@@ -1,0 +1,3491 @@
+diff --git a/.gitignore b/.gitignore
+index e0f3322..08607e6 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -3,4 +3,6 @@ __pycache__/
+ *.pyc
+ db.sqlite3
+ .env
+-backend/staticfiles/
+\ No newline at end of file
++backend/staticfiles/
++# Firmware secrets (copy firmware/bus_tracker/config_template.h to config.h)
++firmware/bus_tracker/config.h
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..eadae13
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,162 @@
++# City Bus Tracker: Real-Time IoT Bus Tracking, Gazipur Chowrasta to Abdullahpur
++
++EEE 4518, Team 504: Fahad Turjo, Tahsin Rahat, Raiyan Samin, Rafi Al Ahmed.
++
++A GPS unit on the bus (ESP32 + NEO-6M + SIMCom A7670E 4G) posts its position to a Django REST backend on Render.
++Passengers open a mobile web map, see live buses and tap a stop for ETAs. Operators get a dashboard and CSV export for the thesis field tests.
++
++```
++ESP32 + NEO-6M + A7670E ──HTTPS POST /api/ingest/──▶ Django + PostgreSQL (Render) ◀── Leaflet web app (phones)
++                                                         │                             /dashboard/ (staff)
++                                                         └─ /api/export/positions.csv ─▶ tools/analyze_field_data.py
++```
++
++## Repository map
++
++| Path | What it is |
++|---|---|
++| `backend/` | Django project (`tracker/`) and app (`buses/`): models, `eta.py`, views, dashboard, management commands |
++| `backend/templates/dashboard.html` | Operator dashboard template |
++| `web/` | Passenger web app (Leaflet), served by WhiteNoise at `/` |
++| `firmware/bus_tracker/` | Production ESP32 sketch (`bus_tracker.ino`, `config_template.h`, `fix_buffer.h`) |
++| `firmware/bench_tests/at_passthrough.ino` | A7670E bench test |
++| `firmware/tests/test_logic.cpp` | PC unit tests for the firmware logic |
++| `data/` | `route.json`, `stops.json` (and `route.fixed.json`, see "Route data" below) |
++| `tools/` | `fake_bus.py`, `replay_trip.py`, `analyze_field_data.py`, `fix_route.py`, `gpx_converter.html` |
++| `docs/` | `api.md`, `driver_guide.md`, `passenger_guide.md`, `charts/` (generated) |
++| `Laptop 1/`, `Laptop 2/` | **Old drafts** with different field names (e.g. `latency_seconds`, `age_s`). Not used. Delete or move them to `archive/` so nobody mixes them in. |
++
++## 0. Route data: do this first
++
++`data/route.json` currently contains a **38 km** path for a corridor that is **13 km** stop-to-stop. It runs south to Tongi, doubles back north almost to Gacha Bazar, then heads south again, so the same road appears at two places in the list. ETAs measure distance *along* this list, so with it they are wrong (e.g. 29 km to Tongi College Gate).
++
++```powershell
++python tools\fix_route.py            # writes data\route.fixed.json (14.6 km, stops in order) and prints a report
++# open it on a map and check it looks right, then:
++python tools\fix_route.py --apply    # backs up route.json -> route.json.bak and replaces it
++python backend\manage.py seed_data   # copies it into the database (Render's build.sh does this on every deploy)
++```
++
++The cleaned file joins two passes of the road with one straight 539 m segment; check that join on a map.
++
++## 1. Run locally on Windows (`E:\bus-tracker`)
++
++```powershell
++cd E:\bus-tracker
++python -m venv venv
++venv\Scripts\activate
++pip install -r requirements.txt
++copy backend\.env.example backend\.env          # DEBUG=1 and a dev SECRET_KEY
++python backend\manage.py migrate
++python backend\manage.py seed_data              # prints the BUS-01 API key: copy it
++python backend\manage.py createsuperuser        # your /dashboard/ and /admin/ login
++python backend\manage.py runserver              # http://127.0.0.1:8000/
++```
++
++In a second terminal, drive a simulated bus:
++
++```powershell
++pip install requests
++python tools\fake_bus.py --key PASTE_KEY --speed-kmh 28
++```
++
++Open `http://127.0.0.1:8000/`, tap a numbered stop for arrivals, and open `/dashboard/` (staff login).
++
++Tests (all must pass before you push):
++
++```powershell
++cd backend
++python manage.py test buses                      # backend + ETA engine (33 tests)
++cd ..
++python tools\replay_trip.py --demo               # ETA sanity check on a synthetic trip
++```
++
++## 2. Deploy on Render
++
++1. **Web service** from the GitHub repo. Build command `./build.sh`. **Start command (Render ignores the Procfile):**
++   `gunicorn --chdir backend tracker.wsgi --bind 0.0.0.0:$PORT --log-file -`
++2. **PostgreSQL** (free) in the same region; copy its *Internal* Database URL.
++3. Environment variables on the web service:
++
++| Variable | Value |
++|---|---|
++| `SECRET_KEY` | long random string. **Missing = the app crashes at boot = 502** |
++| `DATABASE_URL` | internal URL of the Render Postgres |
++| `DEBUG` | `0` (or leave unset) |
++| `DJANGO_SUPERUSER_USERNAME` / `_EMAIL` / `_PASSWORD` | creates your login on deploy (the free plan has no shell). The email must be a valid address. |
++| `NUM_PROXIES` | `1` (default) |
++
++4. Deploy, then read the build log: it prints `API key for BUS-01` once (the key is also visible in `/admin/`).
++
++### If you see 502 Bad Gateway
++
++| Cause | Check |
++|---|---|
++| Service is asleep | Free services spin down after 15 min idle; the next request takes **about a minute**, during which Render may answer 502/503. The passenger app shows "Server is waking up" and retries. A bus posting every 5 s keeps it awake. |
++| Missing `SECRET_KEY` | Logs show `ImproperlyConfigured`. |
++| Wrong start command | Render does not read `Procfile`; set the start command in the dashboard. |
++| Build failed / migrations not applied | Open the Events tab; `build.sh` runs `collectstatic`, `migrate`, `seed_data`. |
++| `DATABASE_URL` wrong | Use the *internal* URL; logs show `OperationalError`. |
++| Bad host | `ALLOWED_HOSTS` already includes `.onrender.com` and `RENDER_EXTERNAL_HOSTNAME`; a custom domain needs `ALLOWED_HOSTS`. |
++
++I verified locally with `DEBUG=0` + gunicorn that `/`, `/api/*`, the dashboard redirect and host checking work. I could **not** reach your live Render service from my environment, so the table above is a checklist, not a diagnosis of the live site.
++
++### Free-tier limits that affect the thesis
++
++- **Free Postgres expires 30 days after creation**, with a 14-day grace period to upgrade before it is deleted (Render docs). Export CSVs after every field test and keep them in the repo or on a drive. Do not leave data only in the database.
++- 1 GB storage. At one point / 5 s about 17,000 rows/day per moving bus, roughly 2 MB/day. Still run `python backend/manage.py prune_positions --days 7` (add `--dry-run` first) after exporting. It always keeps each bus's newest row.
++- 750 free instance hours per month and ~1 min cold start.
++
++## 3. API summary (full contract in `docs/api.md`)
++
++| Endpoint | Notes |
++|---|---|
++| `POST /api/ingest/` | `X-API-Key`; rate-limited (120/min per key, 600/min per IP); stores `latency_s`; logs gaps and probable restarts |
++| `GET /api/buses/` | latest position per bus |
++| `GET /api/routes/<id>/` | path + stops |
++| `GET /api/stops/<id>/etas/` | approaching buses, soonest first |
++| `GET /dashboard/` | staff only |
++| `GET /api/export/positions.csv?bus_id=&start_date=&end_date=` | staff only |
++
++## 4. Firmware
++
++1. Install in Arduino IDE: ESP32 board package (2.x or 3.x), **lewisxhe/TinyGSM-fork**, **TinyGPSPlus**.
++2. Copy `firmware/bus_tracker/config_template.h` to `config.h` and fill in `APN`, `BUS_ID`, `API_KEY` (git-ignored).
++3. **Bench first:** flash `firmware/bench_tests/at_passthrough.ino`, open the Serial Monitor at 115200, type `#test`. Fix power/SIM/APN until all six checks pass.
++4. Flash `bus_tracker.ino` and watch the Serial Monitor and the LED (see `docs/driver_guide.md`).
++
++**Please read:** I could not compile or run the firmware on hardware here.
++- I checked every TinyGSM call against the real `lewisxhe/TinyGSM-fork` source, and the pure logic (ring buffer, ISO-8601 time, JSON, HTTP status handling) is unit-tested on a PC (`g++ -std=c++17 -I firmware/bus_tracker firmware/tests/test_logic.cpp -o test_logic && ./test_logic`).
++- **Deviation from the brief:** in that fork, `#define TINY_GSM_MODEM_A7670` does **not** provide `TinyGsmClientSecure` (its header says to use the SSL variant). The sketch uses `TINY_GSM_MODEM_A76XXSSL`, which supports the A7670E and provides `TinyGsmClientSecure`.
++- TLS is encrypted but the modem does not verify the server certificate (the library default). Acceptable for the thesis; note it as a limitation.
++- Set `PWRKEY_ACTIVE_HIGH` in `config.h` to match your wiring (LilyGO-style transistor = 1, direct to module = 0). The power-on/off pulse lengths (1.2 s / 3 s) should be confirmed on your board.
++- Dead zones (no 4G registration) are **not** counted as HTTP failures, otherwise the ESP32 would reboot and lose its RAM buffer exactly when the buffer is needed. Only failures while registered trigger the modem reset (after 3, 6, 9) and `ESP.restart()` (after 10).
++- Each buffered point is a separate HTTPS POST (about 2 to 4 s with the TLS handshake), so a full 50-point backlog takes a few minutes to drain. A batch endpoint would be faster but changes the API contract, so it needs the team's agreement.
++
++## 5. ETA method (`backend/buses/eta.py`)
++
++Bus and stop are snapped to the nearest route vertex; distance is the cumulative haversine distance along `Route.path`; speed is an EMA (alpha 0.3) of the last 12 reported speeds, floored at 3 m/s; ETA = distance / speed + 20 s per intermediate stop; a stop with an index below the bus's is "passed" and omitted. A bus silent for 15+ minutes is left out, and one silent for more than 60 s is flagged `stale`.
++
++Known limits: the route is one-way, so a bus driving back toward Gazipur sees every stop as passed; snapping is to vertices (up to ~130 m of error where vertices are far apart); it only works if the route polyline does not double back (section 0).
++
++## 6. Field test workflow and analysis
++
++1. Run the trip; note actual stop arrival times by hand into `eta_log.csv`:
++   `bus_code,stop_name,distance_m,predicted_arrival,actual_arrival` (ISO timestamps or HH:MM:SS, one style per file; `distance_m` and `predicted_arrival` come from the app/API when you observed the bus).
++2. In `/dashboard/` download the CSV for the test day.
++3. `python tools\analyze_field_data.py positions.csv eta_log.csv`
++4. `python tools\replay_trip.py positions.csv --bus BUS-01 --stop 5` to check ETA behaviour on the real trip.
++5. Results and charts appear in `docs\charts\`: `latency_distribution.png`, `eta_error_vs_distance.png`, `coverage_gaps_map.html`.
++
++`python tools\analyze_field_data.py --demo` produces **synthetic** data so you can see the output format. Never quote its numbers.
++
++Definitions used (state them in the thesis):
++- **Latency** = `received_at - fix_time` per packet (the GPS clock vs the server clock). Delayed store-and-forward packets show up as large latency, so report the median and the 90th percentile, not the mean.
++- **Packet delivery rate** = received / expected, per trip. Expected = 1 + for each consecutive pair of received fixes `max(1, round(gap / interval))`, with interval 5 s if the earlier fix was moving (> 3 km/h) else 45 s. Trips are split where `fix_time` is silent for more than 10 minutes. Buffered points delivered late count as delivered. It cannot see loss at the very start or end of a trip.
++- **Coverage gap** = a moving bus' consecutive packets more than 15 s apart in `received_at` (not `fix_time`, which stays continuous under store-and-forward).
++- **ETA error** = `|predicted_arrival - actual_arrival|` from your manual log.
++- **Algorithm comparison** is computed from `positions.csv` alone: EMA ETA vs the mean stop-to-stop travel time of the *other* trips (leave-one-out). With one trip the history is that same trip, which flatters it, and the script says so. Record several trips.
++
++## 7. Team ownership
++
++Module 1 (ETA + passenger app): Tahsin and Fahad. Module 2 (firmware): Raiyan and Rafi. Module 3 (dashboard, hardening): Fahad and Raiyan. Module 4 (analysis, docs): Tahsin, Rafi and Raiyan. Changes to `docs/api.md` need agreement from Fahad and Raiyan.
+diff --git a/backend/buses/dashboard_views.py b/backend/buses/dashboard_views.py
+new file mode 100644
+index 0000000..40cf802
+--- /dev/null
++++ b/backend/buses/dashboard_views.py
+@@ -0,0 +1,113 @@
++"""Operator dashboard (/dashboard/) and CSV export (/api/export/positions.csv). Staff only."""
++import csv
++import datetime as dt
++import re
++import statistics
++
++from django.contrib.admin.views.decorators import staff_member_required
++from django.http import HttpResponseBadRequest, StreamingHttpResponse
++from django.shortcuts import render
++from django.utils import timezone
++
++from .models import Bus, Position
++
++ONLINE_S = 60          # reported within this many seconds -> Online
++ALERT_S = 60           # silent for longer than this -> top alert banner
++LATENCY_SAMPLE = 1000  # newest latency values of today used for the median
++REFRESH_S = 10
++
++CSV_COLUMNS = ["bus_code", "lat", "lng", "speed", "heading", "fix_time", "received_at", "latency_s"]
++
++
++def _ago(seconds):
++    s = int(seconds)
++    if s < 60:
++        return f"{s} s"
++    if s < 3600:
++        return f"{s // 60} min {s % 60:02d} s"
++    return f"{s // 3600} h {(s % 3600) // 60:02d} min"
++
++
++def _local_day_start(now):
++    local = timezone.localtime(now)
++    return local.replace(hour=0, minute=0, second=0, microsecond=0)
++
++
++@staff_member_required
++def dashboard(request):
++    now = timezone.now()
++    day_start = _local_day_start(now)
++    rows, alerts = [], []
++    for bus in Bus.objects.select_related("route").order_by("code"):
++        today = bus.positions.filter(received_at__gte=day_start)
++        last = bus.positions.order_by("-received_at", "-id").first()
++        row = {"code": bus.code, "route": bus.route.name if bus.route else "-", "online": False,
++               "last_seen_s": None, "last_seen_txt": "never", "speed": None,
++               "median_latency": None, "today_count": today.count(), "silent": False}
++        if last:
++            age = max(0, (now - last.received_at).total_seconds())
++            lats = list(today.exclude(latency_s__isnull=True).order_by("-received_at")
++                        .values_list("latency_s", flat=True)[:LATENCY_SAMPLE])
++            row.update(last_seen_s=int(age), last_seen_txt=_ago(age), speed=round(last.speed, 1),
++                       online=age <= ONLINE_S, silent=age > ALERT_S,
++                       median_latency=round(statistics.median(lats), 2) if lats else None)
++            if row["silent"]:
++                alerts.append({"code": bus.code, "age": _ago(age)})
++        rows.append(row)
++    return render(request, "dashboard.html", {
++        "rows": rows, "alerts": alerts, "now": timezone.localtime(now), "refresh_s": REFRESH_S,
++        "alert_s": ALERT_S, "online_s": ONLINE_S, "buses": [r["code"] for r in rows],
++    })
++
++
++def _parse_date(value):
++    return dt.date.fromisoformat(value) if value else None
++
++
++@staff_member_required
++def export_positions(request):
++    """
++    GET /api/export/positions.csv?bus_id=BUS-01&start_date=2026-11-21&end_date=2026-11-22
++    All filters optional. bus_id = bus code (BUS-01) or numeric id. Dates are inclusive local days.
++    """
++    try:
++        start, end = _parse_date(request.GET.get("start_date")), _parse_date(request.GET.get("end_date"))
++    except ValueError:
++        return HttpResponseBadRequest("start_date / end_date must be YYYY-MM-DD")
++    if start and end and end < start:
++        return HttpResponseBadRequest("end_date is before start_date")
++
++    qs = Position.objects.select_related("bus").order_by("received_at", "id")
++    bus_id = (request.GET.get("bus_id") or "").strip()
++    if bus_id:
++        qs = qs.filter(bus_id=int(bus_id)) if bus_id.isdigit() else qs.filter(bus__code=bus_id)
++    tz = timezone.get_current_timezone()
++    if start:
++        qs = qs.filter(received_at__gte=dt.datetime.combine(start, dt.time.min, tzinfo=tz))
++    if end:
++        qs = qs.filter(received_at__lt=dt.datetime.combine(end + dt.timedelta(days=1), dt.time.min, tzinfo=tz))
++
++    def iso(v):   # always UTC with a Z, so pandas / the replay tool parse it unambiguously
++        return v.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z" if v else ""
++
++    class Echo:
++        def write(self, value):
++            return value
++
++    writer = csv.writer(Echo())
++
++    def stream():
++        yield writer.writerow(CSV_COLUMNS)
++        for p in qs.iterator(chunk_size=2000):
++            yield writer.writerow([p.bus.code, p.lat, p.lng, p.speed, p.heading, iso(p.fix_time),
++                                   iso(p.received_at), "" if p.latency_s is None else p.latency_s])
++
++    name = "positions"
++    if bus_id:
++        name += "_" + re.sub(r"[^A-Za-z0-9_-]", "_", bus_id)
++    if start or end:
++        name += f"_{start or 'begin'}_{end or 'now'}"
++    resp = StreamingHttpResponse(stream(), content_type="text/csv; charset=utf-8")
++    resp["Content-Disposition"] = f'attachment; filename="{name}.csv"'
++    resp["Cache-Control"] = "no-store"
++    return resp
+diff --git a/backend/buses/eta.py b/backend/buses/eta.py
+new file mode 100644
+index 0000000..9a06cee
+--- /dev/null
++++ b/backend/buses/eta.py
+@@ -0,0 +1,122 @@
++"""
++eta.py - Smart ETA engine for the City Bus Tracker.
++
++Pure Python (no Django imports) so the very same code runs inside the API (views.py) and in the
++offline tools (tools/replay_trip.py, tools/analyze_field_data.py).
++
++Method
++  1. Snap the bus and the target stop onto the nearest route vertices (i and j).
++  2. j < i  -> the bus already passed the stop -> None.
++  3. distance = cumulative haversine distance along Route.path from vertex i to vertex j.
++  4. speed    = EMA (alpha 0.3) of the recent reported speeds, floored at 3.0 m/s (10.8 km/h) so a
++                jammed bus never produces an infinite or absurd ETA.
++  5. ETA      = distance / speed + 20 s dwell for every stop strictly between the bus and the target.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass
++from math import asin, cos, radians, sin, sqrt
++from typing import Iterable, List, Optional, Sequence
++
++EARTH_RADIUS_M = 6_371_000.0
++EMA_ALPHA = 0.3            # weight of the newest speed sample
++MIN_SPEED_MS = 3.0         # 10.8 km/h floor
++DWELL_S = 20.0             # seconds added per intermediate stop
++EMA_SAMPLES = 12           # how many recent Position rows the API feeds into the EMA
++
++Point = Sequence[float]    # [lat, lng]
++
++
++def haversine(a: Point, b: Point) -> float:
++    """Great-circle distance in metres between two [lat, lng] points."""
++    lat1, lng1, lat2, lng2 = map(radians, (a[0], a[1], b[0], b[1]))
++    h = sin((lat2 - lat1) / 2) ** 2 + cos(lat1) * cos(lat2) * sin((lng2 - lng1) / 2) ** 2
++    return 2 * EARTH_RADIUS_M * asin(min(1.0, sqrt(h)))
++
++
++def nearest_index(path: Sequence[Point], point: Point) -> int:
++    """Index of the route vertex closest to `point` (linear scan; fine for ~700 vertices)."""
++    if not path:
++        raise ValueError("route path is empty")
++    best_i, best_d = 0, float("inf")
++    for k, v in enumerate(path):
++        d = haversine(v, point)
++        if d < best_d:
++            best_i, best_d = k, d
++    return best_i
++
++
++def cumulative_distances(path: Sequence[Point]) -> List[float]:
++    """cum[k] = metres along the route from vertex 0 to vertex k."""
++    cum = [0.0]
++    for k in range(1, len(path)):
++        cum.append(cum[-1] + haversine(path[k - 1], path[k]))
++    return cum
++
++
++def distance_along(path: Sequence[Point], i: int, j: int, cum: Optional[Sequence[float]] = None) -> float:
++    """Route distance in metres from vertex i to vertex j (i <= j)."""
++    if cum is not None:
++        return cum[j] - cum[i]
++    return sum(haversine(path[k], path[k + 1]) for k in range(i, j))
++
++
++class SpeedEma:
++    """Streaming EMA of speed (m/s) with a floor. One instance per bus."""
++
++    def __init__(self, alpha: float = EMA_ALPHA, floor: float = MIN_SPEED_MS):
++        self.alpha, self.floor, self._ema = alpha, floor, None
++
++    def update(self, speed_kmh: Optional[float]) -> float:
++        if speed_kmh is not None and speed_kmh == speed_kmh:          # skip None / NaN
++            v = max(0.0, float(speed_kmh)) / 3.6
++            self._ema = v if self._ema is None else self.alpha * v + (1 - self.alpha) * self._ema
++        return self.value
++
++    @property
++    def value(self) -> float:
++        """Smoothed speed in m/s, never below the floor."""
++        return self.floor if self._ema is None else max(self._ema, self.floor)
++
++
++def ema_speed_ms(speeds_kmh: Iterable[Optional[float]], alpha: float = EMA_ALPHA) -> float:
++    """EMA of speeds given OLDEST FIRST in km/h; returns m/s, never below MIN_SPEED_MS."""
++    ema = SpeedEma(alpha)
++    for s in speeds_kmh:
++        ema.update(s)
++    return ema.value
++
++
++@dataclass(frozen=True)
++class EtaResult:
++    eta_seconds: float
++    distance_m: float
++    stops_between: int
++    speed_ms: float
++    bus_index: int
++    stop_index: int
++
++    @property
++    def speed_kmh(self) -> float:
++        return self.speed_ms * 3.6
++
++
++def eta_for_stop(path: Sequence[Point], bus_point: Point, stop_index: int, speed_ms: float,
++                 stop_indexes: Iterable[int] = (), cum: Optional[Sequence[float]] = None,
++                 bus_index: Optional[int] = None) -> Optional[EtaResult]:
++    """
++    ETA of a bus at `bus_point` to the stop that sits on route vertex `stop_index`.
++
++    `speed_ms`     smoothed speed (use SpeedEma / ema_speed_ms; it is floored again here defensively)
++    `stop_indexes` route vertex index of EVERY stop on the route (for the dwell time)
++    `cum`          optional precomputed cumulative_distances(path)
++    `bus_index`    optional pre-snapped vertex (skips the snapping scan)
++    Returns None when the bus has already passed the stop (stop_index < bus_index).
++    """
++    i = nearest_index(path, bus_point) if bus_index is None else bus_index
++    if stop_index < i:
++        return None
++    speed = max(float(speed_ms), MIN_SPEED_MS)
++    dist = distance_along(path, i, stop_index, cum)
++    between = sum(1 for k in stop_indexes if i < k < stop_index)
++    return EtaResult(dist / speed + DWELL_S * between, dist, between, speed, i, stop_index)
+diff --git a/backend/buses/management/commands/prune_positions.py b/backend/buses/management/commands/prune_positions.py
+new file mode 100644
+index 0000000..a408f2b
+--- /dev/null
++++ b/backend/buses/management/commands/prune_positions.py
+@@ -0,0 +1,40 @@
++from datetime import timedelta
++
++from django.core.management.base import BaseCommand, CommandError
++from django.db.models import Max
++from django.utils import timezone
++
++from buses.models import Bus, Position
++
++CHUNK = 5000
++
++
++class Command(BaseCommand):
++    help = ("Delete Position rows older than --days (default 7) to stay inside the Render PostgreSQL "
++            "free-tier size limit. Each bus's newest row is always kept so /api/buses/ never goes empty.")
++
++    def add_arguments(self, parser):
++        parser.add_argument("--days", type=int, default=7, help="Keep this many days of telemetry (default 7).")
++        parser.add_argument("--dry-run", action="store_true", help="Only report what would be deleted.")
++
++    def handle(self, *args, **opts):
++        days = opts["days"]
++        if days < 1:
++            raise CommandError("--days must be at least 1.")
++        cutoff = timezone.now() - timedelta(days=days)
++
++        keep = list(Position.objects.values("bus_id").annotate(last=Max("id")).values_list("last", flat=True))
++        qs = Position.objects.filter(received_at__lt=cutoff).exclude(pk__in=keep)
++        total = qs.count()
++        if opts["dry_run"]:
++            self.stdout.write(f"[dry-run] would delete {total} position(s) older than {cutoff:%Y-%m-%d %H:%M} UTC.")
++            return
++
++        deleted = 0
++        while True:                                   # small batches: short locks, bounded memory
++            ids = list(qs.values_list("pk", flat=True)[:CHUNK])
++            if not ids:
++                break
++            deleted += Position.objects.filter(pk__in=ids).delete()[0]
++        self.stdout.write(self.style.SUCCESS(
++            f"Deleted {deleted} position(s) older than {days} day(s); {Position.objects.count()} remain."))
+diff --git a/backend/buses/migrations/0002_position_latency.py b/backend/buses/migrations/0002_position_latency.py
+new file mode 100644
+index 0000000..41ad83a
+--- /dev/null
++++ b/backend/buses/migrations/0002_position_latency.py
+@@ -0,0 +1,39 @@
++# Generated by Django 5.2.19 on 2026-11-27 20:05
++
++import django.utils.timezone
++from django.db import migrations, models
++
++
++def backfill_latency(apps, schema_editor):
++    """Fill latency_s for rows stored before this migration (received_at - fix_time)."""
++    Position = apps.get_model("buses", "Position")
++    batch = []
++    for p in Position.objects.filter(latency_s__isnull=True, fix_time__isnull=False).iterator(chunk_size=2000):
++        p.latency_s = round((p.received_at - p.fix_time).total_seconds(), 3)
++        batch.append(p)
++        if len(batch) >= 2000:
++            Position.objects.bulk_update(batch, ["latency_s"])
++            batch = []
++    if batch:
++        Position.objects.bulk_update(batch, ["latency_s"])
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ('buses', '0001_initial'),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name='position',
++            name='latency_s',
++            field=models.FloatField(blank=True, null=True),
++        ),
++        migrations.AlterField(
++            model_name='position',
++            name='received_at',
++            field=models.DateTimeField(default=django.utils.timezone.now),
++        ),
++        migrations.RunPython(backfill_latency, migrations.RunPython.noop),
++    ]
+diff --git a/backend/buses/models.py b/backend/buses/models.py
+index 2dda082..0cd9a4c 100644
+--- a/backend/buses/models.py
++++ b/backend/buses/models.py
+@@ -1,6 +1,7 @@
+ import secrets
+ 
+ from django.db import models
++from django.utils import timezone
+ 
+ 
+ def generate_api_key() -> str:
+@@ -46,7 +47,11 @@ class Position(models.Model):
+     speed = models.FloatField(default=0)      # km/h
+     heading = models.FloatField(default=0)    # degrees
+     fix_time = models.DateTimeField(null=True, blank=True)   # when the GPS fix was taken (device, UTC)
+-    received_at = models.DateTimeField(auto_now_add=True)    # when the server stored it
++    # Set explicitly by the ingest view (default= instead of auto_now_add) so latency is computed
++    # from the very same instant that is stored.
++    received_at = models.DateTimeField(default=timezone.now)
++    # received_at - fix_time in seconds, stored at ingest so exports/dashboards need no recomputation.
++    latency_s = models.FloatField(null=True, blank=True)
+ 
+     class Meta:
+         ordering = ["-received_at"]
+@@ -55,9 +60,11 @@ class Position(models.Model):
+     @property
+     def delay_seconds(self):
+         """End-to-end delay (GPS fix -> server), or None if the device sent no fix_time."""
++        if self.latency_s is not None:
++            return round(self.latency_s, 1)
+         if self.fix_time is None:
+             return None
+         return round((self.received_at - self.fix_time).total_seconds(), 1)
+ 
+     def __str__(self):
+-        return f"{self.bus} @ {self.received_at:%H:%M:%S}"
+\ No newline at end of file
++        return f"{self.bus} @ {self.received_at:%H:%M:%S}"
+diff --git a/backend/buses/test_eta.py b/backend/buses/test_eta.py
+new file mode 100644
+index 0000000..4f33487
+--- /dev/null
++++ b/backend/buses/test_eta.py
+@@ -0,0 +1,56 @@
++"""Pure-Python tests for eta.py (no database). Run from /backend:  python manage.py test buses"""
++import unittest
++
++from . import eta
++
++# 101-vertex straight route heading north, ~33 m between vertices.
++PATH = [[23.0 + k * 0.0003, 90.0] for k in range(101)]
++CUM = eta.cumulative_distances(PATH)
++SEG = eta.haversine(PATH[0], PATH[1])
++
++
++class EtaEngineTests(unittest.TestCase):
++    def test_haversine_one_degree_latitude(self):
++        self.assertAlmostEqual(eta.haversine([0, 0], [1, 0]), 111_195, delta=50)
++
++    def test_nearest_index_snaps(self):
++        self.assertEqual(eta.nearest_index(PATH, [23.0151, 90.00002]), 50)
++
++    def test_passed_stop_returns_none(self):
++        self.assertIsNone(eta.eta_for_stop(PATH, PATH[60], 40, 10.0, [40], CUM))
++
++    def test_distance_and_eta_without_dwell(self):
++        r = eta.eta_for_stop(PATH, PATH[10], 40, 10.0, [10, 40], CUM)
++        self.assertAlmostEqual(r.distance_m, 30 * SEG, places=3)
++        self.assertEqual(r.stops_between, 0)
++        self.assertAlmostEqual(r.eta_seconds, 30 * SEG / 10.0, places=3)
++
++    def test_dwell_counts_only_intermediate_stops(self):
++        r = eta.eta_for_stop(PATH, PATH[10], 40, 10.0, [10, 20, 30, 40, 70], CUM)   # 20 and 30 are between
++        self.assertEqual(r.stops_between, 2)
++        self.assertAlmostEqual(r.eta_seconds, 30 * SEG / 10.0 + 40, places=3)
++
++    def test_speed_floor_prevents_absurd_eta(self):
++        self.assertEqual(eta.ema_speed_ms([0, 0, 0]), eta.MIN_SPEED_MS)
++        self.assertEqual(eta.ema_speed_ms([]), eta.MIN_SPEED_MS)
++        r = eta.eta_for_stop(PATH, PATH[0], 10, 0.0, [], CUM)
++        self.assertAlmostEqual(r.eta_seconds, 10 * SEG / 3.0, places=3)
++
++    def test_ema_alpha_and_units(self):
++        self.assertAlmostEqual(eta.ema_speed_ms([36.0] * 5), 10.0, places=6)
++        # [36, 72]: 0.3*20 + 0.7*10 = 13 m/s
++        self.assertAlmostEqual(eta.ema_speed_ms([36.0, 72.0]), 13.0, places=6)
++
++    def test_ema_weights_recent_samples(self):
++        self.assertGreater(eta.ema_speed_ms([30] * 9 + [60]), eta.ema_speed_ms([60] + [30] * 9))
++
++    def test_ema_ignores_none_and_nan(self):
++        self.assertAlmostEqual(eta.ema_speed_ms([36.0, None, float("nan"), 36.0]), 10.0, places=6)
++
++    def test_at_stop_is_zero(self):
++        r = eta.eta_for_stop(PATH, PATH[40], 40, 10.0, [40], CUM)
++        self.assertEqual((r.eta_seconds, r.distance_m), (0.0, 0.0))
++
++    def test_cumulative_matches_sum(self):
++        self.assertAlmostEqual(CUM[-1], 100 * SEG, places=3)
++        self.assertAlmostEqual(eta.distance_along(PATH, 5, 25), eta.distance_along(PATH, 5, 25, CUM), places=6)
+diff --git a/backend/buses/tests.py b/backend/buses/tests.py
+index 471c089..c378e2f 100644
+--- a/backend/buses/tests.py
++++ b/backend/buses/tests.py
+@@ -1,17 +1,36 @@
++import csv
++import io
++from datetime import timedelta
++
++from django.contrib.auth import get_user_model
++from django.core.cache import cache
++from django.core.management import call_command
+ from django.urls import reverse
+ from django.utils import timezone
+ from rest_framework.test import APITestCase
+ 
+-from .models import Bus, Position, Route
++from .models import Bus, Position, Route, Stop
+ 
+ KEY = "test-key-123"
++# ~33 m vertex spacing, 11 km north->south like the real corridor
++PATH = [[24.0 - k * 0.0003, 90.4] for k in range(300)]
++
++
++def make_route():
++    route = Route.objects.create(name="Test", path=PATH)
++    stops = [Stop.objects.create(route=route, code=f"S{i}", name=f"Stop {i}", lat=PATH[v][0], lng=PATH[v][1], order=i)
++             for i, v in enumerate([0, 100, 200, 299], start=1)]
++    return route, stops
+ 
+ 
+ class IngestTests(APITestCase):
+     @classmethod
+     def setUpTestData(cls):
+-        route = Route.objects.create(name="Test", path=[[24.0, 90.42], [23.95, 90.41], [23.879, 90.4005]])
+-        Bus.objects.create(code="BUS-01", route=route, api_key=KEY)
++        cls.route = Route.objects.create(name="Test", path=[[24.0, 90.42], [23.95, 90.41], [23.879, 90.4005]])
++        Bus.objects.create(code="BUS-01", route=cls.route, api_key=KEY)
++
++    def setUp(self):
++        cache.clear()
+ 
+     def post(self, overrides=None, key=KEY):
+         body = {"bus_id": "BUS-01", "lat": 23.95, "lng": 90.41, "speed": 20, "heading": 90}
+@@ -19,7 +38,6 @@ class IngestTests(APITestCase):
+         extra = {"HTTP_X_API_KEY": key} if key is not None else {}
+         return self.client.post(reverse("ingest"), body, format="json", **extra)
+ 
+-    # --- the 3 required tests ---
+     def test_valid_post_is_stored(self):
+         res = self.post({"fix_time": timezone.now().isoformat()})
+         self.assertEqual(res.status_code, 201)
+@@ -36,11 +54,181 @@ class IngestTests(APITestCase):
+         self.assertEqual(self.post({"lng": -181}).status_code, 400)
+         self.assertEqual(Position.objects.count(), 0)
+ 
+-    # --- extras covering the other validation rules ---
+     def test_speed_above_120_is_rejected(self):
+         self.assertEqual(self.post({"speed": 150}).status_code, 400)
+ 
+     def test_position_far_from_route_is_rejected(self):
+-        res = self.post({"lat": 23.78, "lng": 90.40})   # ~11 km south of Abdullahpur
++        res = self.post({"lat": 23.78, "lng": 90.40})
+         self.assertEqual(res.status_code, 400)
+-        self.assertEqual(res.data["error"], "off_route")
+\ No newline at end of file
++        self.assertEqual(res.data["error"], "off_route")
++
++    def test_latency_is_computed_from_utc_z_timestamp(self):
++        fix = (timezone.now() - timedelta(seconds=7)).strftime("%Y-%m-%dT%H:%M:%SZ")   # firmware format
++        res = self.post({"fix_time": fix})
++        self.assertEqual(res.status_code, 201)
++        self.assertAlmostEqual(res.data["latency_s"], 7.5, delta=1.5)
++        self.assertAlmostEqual(Position.objects.get().latency_s, res.data["latency_s"], places=3)
++
++    def test_latency_with_non_utc_offset_is_still_correct(self):
++        fix = (timezone.now() - timedelta(seconds=5)).astimezone(timezone.get_fixed_timezone(360)).isoformat()
++        res = self.post({"fix_time": fix})
++        self.assertAlmostEqual(res.data["latency_s"], 5, delta=1.5)
++
++    def test_no_fix_time_means_no_latency(self):
++        res = self.post()
++        self.assertIsNone(res.data["latency_s"])
++
++    def test_gap_and_restart_are_logged(self):
++        self.post({"fix_time": timezone.now().isoformat()})
++        Position.objects.update(received_at=timezone.now() - timedelta(minutes=5))
++        with self.assertLogs("buses.ingest", level="WARNING") as cm:
++            self.post({"fix_time": timezone.now().isoformat()})
++        self.assertTrue(any("probable unit restart" in m for m in cm.output))
++
++    def test_flush_after_gap_is_logged_as_buffered(self):
++        self.post({"fix_time": timezone.now().isoformat()})
++        Position.objects.update(received_at=timezone.now() - timedelta(minutes=5))
++        with self.assertLogs("buses.ingest", level="WARNING") as cm:
++            self.post({"fix_time": (timezone.now() - timedelta(minutes=4)).isoformat()})
++        self.assertTrue(any("buffered" in m for m in cm.output))
++
++    def test_ingest_is_rate_limited_per_key(self):
++        from django.conf import settings
++        from rest_framework.throttling import SimpleRateThrottle
++        old = dict(SimpleRateThrottle.THROTTLE_RATES)
++        SimpleRateThrottle.THROTTLE_RATES = {**old, "ingest": "3/minute"}
++        try:
++            codes = [self.post().status_code for _ in range(5)]
++        finally:
++            SimpleRateThrottle.THROTTLE_RATES = old
++        self.assertEqual(codes[:3], [201, 201, 201])
++        self.assertEqual(codes[3:], [429, 429])
++
++
++class StopEtaTests(APITestCase):
++    @classmethod
++    def setUpTestData(cls):
++        cls.route, cls.stops = make_route()
++        cls.bus1 = Bus.objects.create(code="BUS-01", route=cls.route, api_key="k1")
++        cls.bus2 = Bus.objects.create(code="BUS-02", route=cls.route, api_key="k2")
++
++    def put(self, bus, idx, speed=36.0, age=2, n=5):
++        for t in range(n):
++            Position.objects.create(bus=bus, lat=PATH[idx][0], lng=PATH[idx][1], speed=speed,
++                                    received_at=timezone.now() - timedelta(seconds=age + (n - t)))
++        Position.objects.create(bus=bus, lat=PATH[idx][0], lng=PATH[idx][1], speed=speed,
++                                received_at=timezone.now() - timedelta(seconds=age))
++
++    def get(self, stop):
++        res = self.client.get(reverse("stop-etas", args=[stop.pk]))
++        self.assertEqual(res.status_code, 200)
++        return res.data
++
++    def test_shape_sorting_and_values(self):
++        self.put(self.bus1, 150)          # 50 vertices before stop 3 (vertex 200)
++        self.put(self.bus2, 190)          # 10 vertices before stop 3 -> sooner
++        data = self.get(self.stops[2])
++        self.assertEqual([d["bus_code"] for d in data], ["BUS-02", "BUS-01"])
++        d = data[0]
++        self.assertEqual(set(d), {"bus_code", "eta_seconds", "eta_minutes", "distance_m", "avg_speed_kmh",
++                                  "last_seen_s", "stale"})
++        self.assertAlmostEqual(d["distance_m"], 10 * 33.36, delta=3)
++        self.assertAlmostEqual(d["eta_seconds"], d["distance_m"] / 10.0, delta=1)   # 36 km/h = 10 m/s, no dwell
++        self.assertAlmostEqual(d["avg_speed_kmh"], 36.0, delta=0.1)
++        self.assertFalse(d["stale"])
++
++    def test_dwell_added_for_intermediate_stops(self):
++        self.put(self.bus1, 50)           # stop 2 (vertex 100) lies between the bus and stop 3 (200)
++        d = self.get(self.stops[2])[0]
++        self.assertAlmostEqual(d["eta_seconds"], d["distance_m"] / 10.0 + 20, delta=1)
++
++    def test_passed_bus_is_hidden(self):
++        self.put(self.bus1, 250)
++        self.assertEqual(self.get(self.stops[2]), [])          # passed stop 3
++        self.assertEqual(len(self.get(self.stops[3])), 1)       # still approaching stop 4
++
++    def test_stale_flag_and_drop(self):
++        self.put(self.bus1, 150, age=90)
++        self.put(self.bus2, 150, age=20 * 60)
++        data = self.get(self.stops[3])
++        self.assertEqual([d["bus_code"] for d in data], ["BUS-01"])
++        self.assertTrue(data[0]["stale"])
++
++    def test_stopped_bus_uses_speed_floor(self):
++        self.put(self.bus1, 150, speed=0.0)
++        d = self.get(self.stops[2])[0]
++        self.assertAlmostEqual(d["avg_speed_kmh"], 10.8, delta=0.1)
++        self.assertAlmostEqual(d["eta_seconds"], d["distance_m"] / 3.0, delta=1)
++
++    def test_unknown_stop_404(self):
++        self.assertEqual(self.client.get(reverse("stop-etas", args=[9999])).status_code, 404)
++
++
++class DashboardTests(APITestCase):
++    @classmethod
++    def setUpTestData(cls):
++        cls.route, _ = make_route()
++        cls.bus = Bus.objects.create(code="BUS-01", route=cls.route, api_key="k")
++        cls.staff = get_user_model().objects.create_user("op", password="pw", is_staff=True)
++        cls.plain = get_user_model().objects.create_user("rider", password="pw")
++
++    def add(self, age_s, latency=3.0):
++        now = timezone.now()
++        Position.objects.create(bus=self.bus, lat=24.0, lng=90.4, speed=25, received_at=now - timedelta(seconds=age_s),
++                                fix_time=now - timedelta(seconds=age_s + latency), latency_s=latency)
++
++    def test_requires_staff(self):
++        self.assertEqual(self.client.get("/dashboard/").status_code, 302)
++        self.client.force_login(self.plain)
++        self.assertEqual(self.client.get("/dashboard/").status_code, 302)
++        self.assertEqual(self.client.get("/api/export/positions.csv").status_code, 302)
++
++    def test_online_bus_no_alert(self):
++        self.add(5)
++        self.client.force_login(self.staff)
++        res = self.client.get("/dashboard/")
++        self.assertEqual(res.status_code, 200)
++        self.assertContains(res, "Online")
++        self.assertNotContains(res, 'role="alert"')
++        self.assertContains(res, "BUS-01")
++
++    def test_silent_bus_raises_alert(self):
++        self.add(300)
++        self.client.force_login(self.staff)
++        res = self.client.get("/dashboard/")
++        self.assertContains(res, 'role="alert"')
++        self.assertContains(res, "Offline")
++
++    def test_csv_export_columns_and_filters(self):
++        self.add(10)
++        other = Bus.objects.create(code="BUS-02", route=self.route, api_key="k2")
++        Position.objects.create(bus=other, lat=24.0, lng=90.4, speed=1)
++        self.client.force_login(self.staff)
++        res = self.client.get("/api/export/positions.csv", {"bus_id": "BUS-01"})
++        rows = list(csv.reader(io.StringIO(b"".join(res.streaming_content).decode())))
++        self.assertEqual(rows[0], ["bus_code", "lat", "lng", "speed", "heading", "fix_time", "received_at", "latency_s"])
++        self.assertEqual(len(rows), 2)
++        self.assertEqual(rows[1][0], "BUS-01")
++        self.assertTrue(rows[1][5].endswith("Z"))
++        today = timezone.localdate().isoformat()
++        res = self.client.get("/api/export/positions.csv", {"start_date": today, "end_date": today})
++        self.assertEqual(len(list(csv.reader(io.StringIO(b"".join(res.streaming_content).decode())))), 3)
++        res = self.client.get("/api/export/positions.csv", {"start_date": "2001-01-01", "end_date": "2001-01-02"})
++        self.assertEqual(len(list(csv.reader(io.StringIO(b"".join(res.streaming_content).decode())))), 1)
++        self.assertEqual(self.client.get("/api/export/positions.csv", {"start_date": "nope"}).status_code, 400)
++
++
++class PruneTests(APITestCase):
++    def test_prune_old_rows_but_keep_each_buses_latest(self):
++        route, _ = make_route()
++        a = Bus.objects.create(code="BUS-01", route=route, api_key="a")
++        b = Bus.objects.create(code="BUS-02", route=route, api_key="b")
++        now = timezone.now()
++        for age_days in (30, 10, 8, 1, 0):
++            Position.objects.create(bus=a, lat=24, lng=90.4, received_at=now - timedelta(days=age_days))
++        Position.objects.create(bus=b, lat=24, lng=90.4, received_at=now - timedelta(days=40))   # idle bus
++        call_command("prune_positions", "--days", "7", "--dry-run")
++        self.assertEqual(Position.objects.count(), 6)
++        call_command("prune_positions", "--days", "7")
++        self.assertEqual(Position.objects.filter(bus=a).count(), 2)
++        self.assertEqual(Position.objects.filter(bus=b).count(), 1)     # newest row kept
+diff --git a/backend/buses/throttles.py b/backend/buses/throttles.py
+new file mode 100644
+index 0000000..8bae4cb
+--- /dev/null
++++ b/backend/buses/throttles.py
+@@ -0,0 +1,24 @@
++"""Rate limits for POST /api/ingest/ (scope 'ingest' in REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'])."""
++import hashlib
++
++from rest_framework.throttling import SimpleRateThrottle
++
++
++class IngestKeyThrottle(SimpleRateThrottle):
++    """Per X-API-Key (so one bus on a changing 4G / CGNAT address is limited as one client)."""
++    scope = "ingest"
++
++    def get_cache_key(self, request, view):
++        key = request.headers.get("X-API-Key", "")
++        if not key:
++            return None                       # no key -> the IP throttle below handles it
++        digest = hashlib.sha256(key.encode()).hexdigest()[:24]
++        return self.cache_format % {"scope": self.scope, "ident": digest}
++
++
++class IngestIPThrottle(SimpleRateThrottle):
++    """Per client IP; a looser backstop that also covers requests with missing / guessed keys."""
++    scope = "ingest_ip"
++
++    def get_cache_key(self, request, view):
++        return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
+diff --git a/backend/buses/urls.py b/backend/buses/urls.py
+index bcc81cd..3633e6c 100644
+--- a/backend/buses/urls.py
++++ b/backend/buses/urls.py
+@@ -1,9 +1,11 @@
+ from django.urls import path
+ 
+-from . import views
++from . import dashboard_views, views
+ 
+ urlpatterns = [
+     path("ingest/", views.ingest, name="ingest"),
+     path("buses/", views.buses, name="buses"),
+     path("routes/<int:pk>/", views.route_detail, name="route-detail"),
+-]
+\ No newline at end of file
++    path("stops/<int:pk>/etas/", views.stop_etas, name="stop-etas"),
++    path("export/positions.csv", dashboard_views.export_positions, name="export-positions"),
++]
+diff --git a/backend/buses/views.py b/backend/buses/views.py
+index 8f0e47f..9c3d0d9 100644
+--- a/backend/buses/views.py
++++ b/backend/buses/views.py
+@@ -1,17 +1,27 @@
++import logging
+ import secrets
++from datetime import timedelta
+ 
+ from django.utils import timezone
+ from django.views.decorators.cache import never_cache
+ from rest_framework import status
+-from rest_framework.decorators import api_view, authentication_classes, permission_classes
++from rest_framework.decorators import api_view, authentication_classes, permission_classes, throttle_classes
+ from rest_framework.generics import get_object_or_404
+ from rest_framework.response import Response
+ 
++from . import eta as eta_engine
+ from .geo import is_near_route_bbox
+-from .models import Bus, Position, Route
++from .models import Bus, Position, Route, Stop
+ from .serializers import IngestSerializer
++from .throttles import IngestIPThrottle, IngestKeyThrottle
++
++logger = logging.getLogger("buses.ingest")
+ 
+ OFF_ROUTE_MARGIN_KM = 5.0
++GAP_LOG_S = 60               # silence (seconds) before a new report is logged as a gap
++RESTART_MAX_LATENCY_S = 15   # a fresh point (not a buffered one) after a gap suggests a unit restart
++STALE_FLAG_S = 60            # stop ETAs mark a bus "stale" after this much silence (matches the map)
++STOP_ETA_DROP_S = 15 * 60    # ...and leave it out of stop ETAs entirely after this much silence
+ 
+ 
+ def _authenticate_bus(request):
+@@ -30,6 +40,7 @@ def _authenticate_bus(request):
+ @api_view(["POST"])
+ @authentication_classes([])
+ @permission_classes([])
++@throttle_classes([IngestKeyThrottle, IngestIPThrottle])
+ def ingest(request):
+     bus = _authenticate_bus(request)
+     if bus is None:
+@@ -47,10 +58,39 @@ def ingest(request):
+             status=status.HTTP_400_BAD_REQUEST,
+         )
+ 
++    received_at = timezone.now()     # one instant for storage AND latency (always timezone-aware UTC)
++    fix_time = d["fix_time"]         # DRF returns an aware datetime (or None)
++    latency_s = round((received_at - fix_time).total_seconds(), 3) if fix_time else None
++
++    previous = bus.positions.order_by("-received_at", "-id").values_list("received_at", flat=True).first()
+     pos = Position.objects.create(
+-        bus=bus, lat=d["lat"], lng=d["lng"], speed=d["speed"], heading=d["heading"], fix_time=d["fix_time"]
++        bus=bus, lat=d["lat"], lng=d["lng"], speed=d["speed"], heading=d["heading"],
++        fix_time=fix_time, received_at=received_at, latency_s=latency_s,
+     )
+-    return Response({"ok": True, "id": pos.pk}, status=status.HTTP_201_CREATED)
++    _log_ingest(bus.code, received_at, previous, latency_s)
++    return Response({"ok": True, "id": pos.pk, "latency_s": latency_s}, status=status.HTTP_201_CREATED)
++
++
++def _log_ingest(code, received_at, previous, latency_s):
++    """Log latency, silent gaps and probable unit restarts (visible in the Render log stream)."""
++    if latency_s is not None:
++        if latency_s < 0:
++            logger.warning("ingest bus=%s latency_s=%.3f NEGATIVE (GPS time ahead of server clock?)", code, latency_s)
++        else:
++            logger.info("ingest bus=%s latency_s=%.3f", code, latency_s)
++    if previous is None:
++        logger.info("ingest bus=%s first report ever", code)
++        return
++    gap = (received_at - previous).total_seconds()
++    if gap > GAP_LOG_S:
++        fresh = latency_s is not None and latency_s <= RESTART_MAX_LATENCY_S
++        if fresh:
++            # Silence followed by a *fresh* fix = the unit rebooted / re-attached (a store-and-forward
++            # flush would arrive with old fix_times and large latency instead).
++            logger.warning("ingest bus=%s GAP %.0fs then fresh fix: probable unit restart", code, gap)
++        else:
++            logger.warning("ingest bus=%s GAP %.0fs; delayed point (latency_s=%s): buffered data flushed",
++                           code, gap, latency_s)
+ 
+ 
+ @never_cache
+@@ -81,4 +121,50 @@ def buses(request):
+ def route_detail(request, pk):
+     route = get_object_or_404(Route, pk=pk)
+     stops = list(route.stops.order_by("order").values("id", "code", "name", "lat", "lng", "order"))
+-    return Response({"id": route.pk, "name": route.name, "path": route.path, "stops": stops})
+\ No newline at end of file
++    return Response({"id": route.pk, "name": route.name, "path": route.path, "stops": stops})
++
++
++def _fmt_eta(res, ema_kmh, last_seen_s, code):
++    return {
++        "bus_code": code,
++        "eta_seconds": int(round(res.eta_seconds)),
++        "eta_minutes": int(round(res.eta_seconds / 60)),
++        "distance_m": int(round(res.distance_m)),
++        "avg_speed_kmh": round(ema_kmh, 1),
++        "last_seen_s": last_seen_s,
++        "stale": last_seen_s > STALE_FLAG_S,
++    }
++
++
++@never_cache
++@api_view(["GET"])
++def stop_etas(request, pk):
++    """
++    GET /api/stops/<pk>/etas/ -> buses still approaching stop <pk>, soonest first.
++    Buses that already passed the stop, or that have been silent for 15+ minutes, are left out.
++    """
++    stop = get_object_or_404(Stop.objects.select_related("route"), pk=pk)
++    path = stop.route.path
++    if not path or len(path) < 2:
++        return Response([])
++    now = timezone.now()
++    cum = eta_engine.cumulative_distances(path)
++    stop_indexes = [eta_engine.nearest_index(path, [s.lat, s.lng]) for s in stop.route.stops.all()]
++    target = eta_engine.nearest_index(path, [stop.lat, stop.lng])
++
++    out = []
++    for bus in Bus.objects.filter(route=stop.route).order_by("code"):
++        recent = list(bus.positions.order_by("-received_at", "-id")[:eta_engine.EMA_SAMPLES])
++        if not recent:
++            continue
++        last = recent[0]
++        last_seen_s = max(0, int((now - last.received_at).total_seconds()))
++        if last_seen_s > STOP_ETA_DROP_S:
++            continue
++        speed_ms = eta_engine.ema_speed_ms([p.speed for p in reversed(recent)])   # oldest first
++        res = eta_engine.eta_for_stop(path, [last.lat, last.lng], target, speed_ms, stop_indexes, cum)
++        if res is None:
++            continue                                   # already passed this stop
++        out.append(_fmt_eta(res, speed_ms * 3.6, last_seen_s, bus.code))
++    out.sort(key=lambda r: r["eta_seconds"])
++    return Response(out)
+diff --git a/backend/templates/dashboard.html b/backend/templates/dashboard.html
+new file mode 100644
+index 0000000..0879ccc
+--- /dev/null
++++ b/backend/templates/dashboard.html
+@@ -0,0 +1,91 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <meta http-equiv="refresh" content="{{ refresh_s }}">
++  <meta name="robots" content="noindex">
++  <title>Operator dashboard | City Bus Tracker</title>
++  <style>
++    :root{--bg:#f3f5f8;--card:#fff;--text:#14202e;--muted:#5d6b7c;--line:#dde3ea;--accent:#1d6fe8;
++          --ok:#12805c;--ok-bg:#dff5ec;--off:#8a1c1c;--off-bg:#fde4e4;--alert-bg:#fff3f3;--alert:#c92a2a}
++    @media (prefers-color-scheme:dark){
++      :root{--bg:#0f1620;--card:#18222f;--text:#e6edf5;--muted:#93a1b3;--line:#2a3646;--accent:#6aa5ff;
++            --ok:#52d6a2;--ok-bg:#12372b;--off:#ff9b9b;--off-bg:#3a1c1f;--alert-bg:#3a1c1f;--alert:#ff7b80}}
++    *{box-sizing:border-box}
++    body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
++    main{max-width:1000px;margin:0 auto;padding:16px 16px 40px}
++    header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 16px;margin-bottom:14px}
++    h1{margin:0;font-size:1.3rem} h2{font-size:1rem;margin:22px 0 8px}
++    .sub{color:var(--muted);font-size:.85rem}
++    .alert{background:var(--alert-bg);border:2px solid var(--alert);border-radius:12px;padding:12px 16px;margin-bottom:16px}
++    .alert strong{color:var(--alert)} .alert ul{margin:6px 0 0;padding-left:20px}
++    .wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:14px}
++    table{border-collapse:collapse;width:100%;min-width:640px}
++    th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
++    th{font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
++    tr:last-child td{border-bottom:0}
++    td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
++    tr.silent td{background:var(--alert-bg)}
++    .badge{display:inline-block;padding:2px 11px;border-radius:999px;font-weight:600;font-size:.8rem}
++    .on{background:var(--ok-bg);color:var(--ok)} .off{background:var(--off-bg);color:var(--off)}
++    form{display:flex;flex-wrap:wrap;gap:10px;align-items:end;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
++    label{display:flex;flex-direction:column;font-size:.78rem;color:var(--muted);gap:3px}
++    input,select{padding:7px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit}
++    button{padding:9px 16px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer}
++    :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
++    .empty{padding:24px;text-align:center;color:var(--muted)}
++  </style>
++</head>
++<body>
++<main>
++  <header>
++    <h1>Operator dashboard</h1>
++    <span class="sub">Updated {{ now|date:"H:i:s" }} &middot; auto-refresh every {{ refresh_s }} s &middot; <a href="/admin/">admin</a></span>
++  </header>
++
++  {% if alerts %}
++  <section class="alert" role="alert">
++    <strong>{{ alerts|length }} bus{{ alerts|length|pluralize:",es" }} silent for more than {{ alert_s }} seconds</strong>
++    <ul>{% for a in alerts %}<li>{{ a.code }} &mdash; last report {{ a.age }} ago</li>{% endfor %}</ul>
++  </section>
++  {% endif %}
++
++  <div class="wrap">
++  {% if rows %}
++    <table>
++      <thead><tr>
++        <th>Bus</th><th>Status</th><th class="num">Last seen</th><th class="num">Speed (km/h)</th>
++        <th class="num">Median latency (s)</th><th class="num">Points today</th>
++      </tr></thead>
++      <tbody>
++      {% for r in rows %}
++        <tr{% if r.silent %} class="silent"{% endif %}>
++          <td><strong>{{ r.code }}</strong><br><span class="sub">{{ r.route }}</span></td>
++          <td>{% if r.online %}<span class="badge on">Online</span>{% else %}<span class="badge off">Offline</span>{% endif %}</td>
++          <td class="num">{{ r.last_seen_txt }}{% if r.last_seen_s is not None %} ago{% endif %}</td>
++          <td class="num">{% if r.speed is None %}&ndash;{% else %}{{ r.speed }}{% endif %}</td>
++          <td class="num">{% if r.median_latency is None %}&ndash;{% else %}{{ r.median_latency }}{% endif %}</td>
++          <td class="num">{{ r.today_count }}</td>
++        </tr>
++      {% endfor %}
++      </tbody>
++    </table>
++  {% else %}
++    <div class="empty">No buses yet. Add one in the <a href="/admin/buses/bus/add/">admin</a> or run <code>seed_data</code>.</div>
++  {% endif %}
++  </div>
++
++  <h2>Export positions (CSV)</h2>
++  <form method="get" action="/api/export/positions.csv">
++    <label>Bus
++      <select name="bus_id"><option value="">All buses</option>
++        {% for c in buses %}<option value="{{ c }}">{{ c }}</option>{% endfor %}</select></label>
++    <label>Start date <input type="date" name="start_date"></label>
++    <label>End date <input type="date" name="end_date"></label>
++    <button type="submit">Download CSV</button>
++  </form>
++  <p class="sub">Columns: bus_code, lat, lng, speed, heading, fix_time, received_at, latency_s. "Points today" and the median use the Asia/Dhaka calendar day.</p>
++</main>
++</body>
++</html>
+diff --git a/backend/tracker/settings.py b/backend/tracker/settings.py
+index 5884448..3e9d655 100644
+--- a/backend/tracker/settings.py
++++ b/backend/tracker/settings.py
+@@ -1,4 +1,4 @@
+-﻿"""Django settings for the City Bus Tracker. All secrets come from environment variables."""
++"""Django settings for the City Bus Tracker. All secrets come from environment variables."""
+ import os
+ from pathlib import Path
+ 
+@@ -122,7 +122,7 @@ AUTH_PASSWORD_VALIDATORS = [
+ ]
+ 
+ LANGUAGE_CODE = "en-us"
+-TIME_ZONE = "UTC"
++TIME_ZONE = "Asia/Dhaka"   # display + "today" boundaries; the database stores UTC (USE_TZ=True)
+ USE_I18N = True
+ USE_TZ = True
+ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+@@ -147,9 +147,14 @@ REST_FRAMEWORK = {
+     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
+     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"]
+     + (["rest_framework.renderers.BrowsableAPIRenderer"] if DEBUG else []),
++    # Throttle classes are attached to /api/ingest/ only (buses.throttles). Passenger reads are not
++    # throttled: many phones share one mobile-carrier IP, so a per-IP read limit would hit real users.
+     "DEFAULT_THROTTLE_RATES": {
+-        "ingest": "60/minute",
++        "ingest": "120/minute",       # per API key; the firmware sends ~12/min, store-and-forward bursts more
++        "ingest_ip": "600/minute",    # per IP backstop
+     },
++    # Render puts one proxy in front of gunicorn; DRF then takes the client IP from X-Forwarded-For.
++    "NUM_PROXIES": None if DEBUG else int(os.environ.get("NUM_PROXIES", "1")),
+ }
+ 
+ # ---- CORS (only needed when frontend runs on a separate port, e.g. Live Server) ----
+diff --git a/backend/tracker/urls.py b/backend/tracker/urls.py
+index 0bd1541..ffead28 100644
+--- a/backend/tracker/urls.py
++++ b/backend/tracker/urls.py
+@@ -1,7 +1,10 @@
+ from django.contrib import admin
+ from django.urls import include, path
+ 
++from buses import dashboard_views
++
+ urlpatterns = [
+     path("admin/", admin.site.urls),
++    path("dashboard/", dashboard_views.dashboard, name="dashboard"),
+     path("api/", include("buses.urls")),
+-]
+\ No newline at end of file
++]
+diff --git a/build.sh b/build.sh
+index 3b6d0ed..3901867 100644
+--- a/build.sh
++++ b/build.sh
+@@ -5,3 +5,10 @@ pip install -r requirements.txt
+ python backend/manage.py collectstatic --no-input
+ python backend/manage.py migrate
+ python backend/manage.py seed_data
++
++# Render's free plan has no shell, so create the operator login from environment variables.
++# Set DJANGO_SUPERUSER_USERNAME / DJANGO_SUPERUSER_EMAIL / DJANGO_SUPERUSER_PASSWORD in the Render dashboard.
++# `|| true`: createsuperuser --noinput exits non-zero when the user already exists (every redeploy).
++if [ -n "${DJANGO_SUPERUSER_USERNAME:-}" ] && [ -n "${DJANGO_SUPERUSER_PASSWORD:-}" ]; then
++  python backend/manage.py createsuperuser --noinput || true
++fi
+diff --git a/data/route.fixed.json b/data/route.fixed.json
+new file mode 100644
+index 0000000..d1759cc
+--- /dev/null
++++ b/data/route.fixed.json
+@@ -0,0 +1 @@
++[[23.992245, 90.383321], [23.992176, 90.383288], [23.991815, 90.383261], [23.991725, 90.383097], [23.991685, 90.382958], [23.9917, 90.382272], [23.990786, 90.38221], [23.990529, 90.382198], [23.990173, 90.382157], [23.989957, 90.382124], [23.989773, 90.382058], [23.989679, 90.382007], [23.989623, 90.382043], [23.98956, 90.382058], [23.989496, 90.38205], [23.989437, 90.38202], [23.989402, 90.381987], [23.989375, 90.381946], [23.988929, 90.381934], [23.988613, 90.381927], [23.988152, 90.3819], [23.987748, 90.381848], [23.987421, 90.38179], [23.987163, 90.381762], [23.98564, 90.381605], [23.98385, 90.381366], [23.983168, 90.381291], [23.982034, 90.381158], [23.980083, 90.380989], [23.980063, 90.381582], [23.980021, 90.3816], [23.979882, 90.381596], [23.97985, 90.381604], [23.97983, 90.381633], [23.978818, 90.380875], [23.978184, 90.380833], [23.977626, 90.380776], [23.977448, 90.380766], [23.976211, 90.380657], [23.974994, 90.380565], [23.973751, 90.380448], [23.973269, 90.380416], [23.971972, 90.380359], [23.971344, 90.380355], [23.970656, 90.380352], [23.969846, 90.38033], [23.969375, 90.380314], [23.968057, 90.380262], [23.967314, 90.380248], [23.966346, 90.380231], [23.96587, 90.3821], [23.965363, 90.38221], [23.9649, 90.382253], [23.964824, 90.381842], [23.9645, 90.381799], [23.96426, 90.381858], [23.964035, 90.38198], [23.963774, 90.382199], [23.963623, 90.382263], [23.963465, 90.382281], [23.963272, 90.382513], [23.963142, 90.382634], [23.963055, 90.38235], [23.963004, 90.382065], [23.962949, 90.381806], [23.962874, 90.381521], [23.962824, 90.381425], [23.962639, 90.381073], [23.962445, 90.380536], [23.961591, 90.380641], [23.961583, 90.380645], [23.961574, 90.380646], [23.961566, 90.380644], [23.961531, 90.380653], [23.960223, 90.380768], [23.959681, 90.380805], [23.958881, 90.380875], [23.957553, 90.381008], [23.956171, 90.381125], [23.955643, 90.38117], [23.955002, 90.381209], [23.95454, 90.381226], [23.954259, 90.381236], [23.953653, 90.381262], [23.952631, 90.381271], [23.950834, 90.38134], [23.949726, 90.381386], [23.949246, 90.381455], [23.948728, 90.381547], [23.948187, 90.381657], [23.947853, 90.381761], [23.947045, 90.38205], [23.945908, 90.382453], [23.94521, 90.382715], [23.94363, 90.383298], [23.943135, 90.383489], [23.94189, 90.383944], [23.941564, 90.384072], [23.940549, 90.384481], [23.939713, 90.384828], [23.939207, 90.385047], [23.938217, 90.385479], [23.937605, 90.385766], [23.937361, 90.385872], [23.936493, 90.386216], [23.935996, 90.386434], [23.935721, 90.386538], [23.934798, 90.386903], [23.933235, 90.387548], [23.931744, 90.388184], [23.931544, 90.388278], [23.930119, 90.388882], [23.929754, 90.389056], [23.929657, 90.38909], [23.928949, 90.389389], [23.928248, 90.389684], [23.927838, 90.389847], [23.926249, 90.390497], [23.926008, 90.390603], [23.925444, 90.390835], [23.924724, 90.391126], [23.924379, 90.391277], [23.923858, 90.391506], [23.922862, 90.391898], [23.922669, 90.391973], [23.922129, 90.392198], [23.921202, 90.392557], [23.920777, 90.392738], [23.920169, 90.392976], [23.919738, 90.393154], [23.919289, 90.393332], [23.918564, 90.393648], [23.91783, 90.393993], [23.917113, 90.394287], [23.916515, 90.394576], [23.91577, 90.394925], [23.915189, 90.395175], [23.914708, 90.395404], [23.914033, 90.395691], [23.913497, 90.395935], [23.91298, 90.396175], [23.912082, 90.396602], [23.911465, 90.39687], [23.911043, 90.397056], [23.910586, 90.397247], [23.910357, 90.397351], [23.909853, 90.397579], [23.90957, 90.397696], [23.909302, 90.397833], [23.909018, 90.397953], [23.908678, 90.398103], [23.908424, 90.398238], [23.908081, 90.398383], [23.90795, 90.398429], [23.907822, 90.398465], [23.907693, 90.398507], [23.907609, 90.398538], [23.907426, 90.398615], [23.907224, 90.398689], [23.907058, 90.398743], [23.90689, 90.398793], [23.906698, 90.398832], [23.906367, 90.398895], [23.905996, 90.39899], [23.905522, 90.399076], [23.905006, 90.399188], [23.904807, 90.399219], [23.904605, 90.399252], [23.904272, 90.399301], [23.904, 90.3993], [23.903911, 90.399302], [23.903826, 90.399297], [23.90379, 90.399299], [23.899333, 90.397218], [23.895805, 90.398244], [23.895818, 90.398778], [23.895825, 90.39956], [23.895276, 90.400197], [23.894188, 90.401118], [23.893531, 90.401669], [23.893229, 90.401879], [23.893018, 90.402021], [23.892847, 90.402105], [23.892708, 90.40213], [23.892378, 90.402137], [23.892306, 90.402127], [23.891947, 90.402089], [23.891112, 90.40189], [23.890041, 90.401612], [23.88958, 90.401495], [23.888972, 90.401326], [23.888692, 90.401235], [23.888246, 90.401073], [23.886787, 90.400535], [23.886016, 90.400396], [23.885846, 90.400381], [23.885687, 90.400376], [23.885372, 90.400396], [23.884711, 90.400453], [23.88408, 90.400566], [23.883759, 90.401586], [23.883616, 90.401507], [23.883479, 90.40139], [23.883324, 90.40134], [23.88312, 90.401306], [23.883119, 90.401093], [23.883095, 90.401026], [23.882998, 90.400754], [23.882768, 90.400782], [23.882427, 90.400824], [23.882326, 90.400845], [23.882222, 90.400862], [23.881519, 90.400978], [23.880542, 90.401168], [23.880191, 90.401248], [23.87987, 90.4013], [23.87961, 90.40135], [23.879576, 90.401355], [23.879251, 90.401401], [23.878935, 90.401439], [23.878585, 90.401448], [23.878336, 90.401435], [23.878005, 90.401375], [23.877698, 90.401296], [23.877266, 90.401201], [23.876824, 90.401101], [23.876511, 90.401033], [23.876502, 90.400786], [23.876793, 90.400872], [23.877436, 90.401036], [23.877743, 90.401109], [23.877732, 90.400632], [23.877716, 90.400143], [23.878193, 90.400168], [23.878389, 90.400189], [23.878467, 90.400212], [23.878525, 90.400218], [23.878539, 90.400283], [23.878555, 90.400357], [23.878578, 90.400373], [23.878611, 90.400384], [23.878651, 90.400388], [23.878702, 90.400387], [23.878754, 90.400387], [23.878934, 90.400372], [23.878972, 90.40037], [23.878983, 90.40037]]
+\ No newline at end of file
+diff --git a/docs/api.md b/docs/api.md
+index 12bdf99..8363980 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -21,7 +21,8 @@ Extra rule: the position must lie within 5 km of the route's bounding box, other
+ 
+ | Status | Meaning | Body |
+ |--------|---------|------|
+-| 201 | Stored | `{"ok": true, "id": 123}` |
++| 201 | Stored | `{"ok": true, "id": 123, "latency_s": 3.2}` (`latency_s` is null without `fix_time`) |
++| 429 | Rate limit (120 requests/min per key, 600/min per IP) | `{"detail": "Request was throttled..."}` |
+ | 400 | Invalid data, malformed JSON, or off route | `{"error": "invalid_data", "details": {...}}` or `{"error": "off_route", "detail": "..."}` |
+ | 401 | Missing/wrong key or unknown `bus_id` | `{"error": "unauthorized"}` |
+ 
+@@ -43,6 +44,19 @@ Latest position of every bus that has reported at least once. Never cached.
+ `updated` is the server receive time; `seconds_ago` is computed by the server, so clients need no clock sync.
+ The web app greys a bus when `seconds_ago` (plus elapsed local time) exceeds 60.
+ 
++## GET /api/stops/<id>/etas/
++Buses still approaching stop `<id>`, soonest first. Buses that already passed the stop are omitted; buses silent for over 15 minutes are omitted; `stale` is true after 60 s of silence. Never cached. Unknown id returns 404.
++
++```json
++[{"bus_code": "BUS-01", "eta_seconds": 240, "eta_minutes": 4, "distance_m": 1150,
++  "avg_speed_kmh": 18.5, "last_seen_s": 3, "stale": false}]
++```
++`distance_m` is measured along the route; `avg_speed_kmh` is the EMA speed (alpha 0.3, floored at 10.8 km/h); `eta_seconds` adds 20 s per intermediate stop.
++
++## GET /dashboard/  and  GET /api/export/positions.csv   (staff login required)
++Dashboard: per-bus status, last seen, speed, median latency (today, Asia/Dhaka) and points today, with an alert for buses silent over 60 s.
++CSV: `?bus_id=BUS-01&start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` (all optional, dates inclusive). Columns: `bus_code,lat,lng,speed,heading,fix_time,received_at,latency_s` (times in UTC with a `Z`).
++
+ ## GET /api/routes/<id>/
+ ```json
+ { "id": 1, "name": "Gazipur Chowrasta - Abdullahpur",
+@@ -53,4 +67,4 @@ The web app greys a bus when `seconds_ago` (plus elapsed local time) exceeds 60.
+ 
+ ## Firmware notes
+ - Send `fix_time` from the GPS UTC clock, not the ESP32 clock.
+-- Treat only `201` as success; retry on network errors and 5xx, drop the point on 400.
+\ No newline at end of file
++- Treat only `201` as success; retry on network errors and 5xx, drop the point on 400/401, back off on 429.
+\ No newline at end of file
+diff --git a/docs/driver_guide.md b/docs/driver_guide.md
+new file mode 100644
+index 0000000..308d3ce
+--- /dev/null
++++ b/docs/driver_guide.md
+@@ -0,0 +1,27 @@
++# Driver guide: bus tracker unit
++
++The small box on the bus sends the bus's position so passengers can see where it is. You do not need to touch it while driving.
++
++## Start of day
++1. Check the fuse (the unit is powered from the bus's 12 V / 24 V system through its own fuse and converter). Turn the bus ignition/accessory on. The unit starts by itself.
++2. Make sure the GPS antenna (flat square) lies with its top facing the sky, on the dashboard or roof, not under metal.
++3. Watch the LED (small light on the box):
++
++| LED | Meaning | What to do |
++|---|---|---|
++| **Slow blink** (1 per second) | Connecting to mobile data (4G), or the last send failed | Wait up to 2 minutes. Normal after switching on and in tunnels or weak-signal areas. |
++| **Fast blink** (about 5 per second) | Looking for GPS satellites | Wait up to 5 minutes outdoors in open sky. |
++| **Solid ON** | GPS found and sending normally | Nothing, you are tracked. |
++| **Off** | No power or unit not running | See troubleshooting. |
++
++Order at start-up: slow blink, then fast blink, then solid. If the signal drops while driving the unit **stores positions and sends them when the signal returns**, so brief dead zones do not lose the trip.
++
++## Troubleshooting
++- **LED off:** check the fuse, the power plug and that the bus accessory power is on. Replace the fuse only with the same rating.
++- **Stays on slow blink more than 5 minutes:** try switching the bus off and on again; check the SIM is firmly seated and the mobile top-up/data pack is active; ask the technician to check the antenna cable.
++- **Stays on fast blink more than 10 minutes in open sky:** check the GPS antenna lead and its position; it should not be covered.
++- **Unit restarts itself:** this is its safety feature (it restarts if it stops responding). It should recover on its own within 2 minutes.
++- Do not open the box, do not wire anything while the bus is running, and report burning smells or heat to the technician immediately.
++
++## End of day
++Switch the bus off. The unit powers down with it.
+diff --git a/docs/passenger_guide.md b/docs/passenger_guide.md
+new file mode 100644
+index 0000000..d57abdd
+--- /dev/null
++++ b/docs/passenger_guide.md
+@@ -0,0 +1,23 @@
++# Passenger guide: track your bus
++
++Open the tracker link on your phone (any browser, nothing to install): **https://bus-tracker-w448.onrender.com**
++
++## What you see
++- The **blue line** is the route from Gazipur Chowrasta to Abdullahpur.
++- The **numbered circles** are bus stops (1 = Gazipur Chowrasta, 8 = Abdullahpur).
++- The **arrow-shaped bus** shows where the bus is and which way it is heading. It turns **grey** if the bus has not reported for more than a minute.
++- The line at the top says when the bus last reported, for example "BUS-01 · Updated 3 s ago".
++
++## Check when the bus arrives at your stop
++1. Tap your stop's numbered circle.
++2. A card slides up, for example **BUS-01 — 4 min (1.15 km)**: minutes until it arrives and how far away it is.
++3. The card refreshes by itself every 5 seconds. Buses that already passed your stop are not listed.
++4. Tap the **x** (or press Esc, or tap the map) to close it.
++
++"Arriving" means less than a minute. "No recent signal" means the position is old, so treat the time as a guess.
++
++## If something looks wrong
++- **"Server is waking up"**: the free server sleeps when nobody uses it. Wait up to a minute; the page retries by itself.
++- **"Can't reach the server"**: your internet may have dropped. The map keeps the last known positions and keeps retrying.
++- **"Waiting for a bus to report"**: no bus is on the road yet.
++- ETAs are estimates based on the bus's recent speed. Heavy traffic can make them change.
+diff --git a/firmware/bench_tests/at_passthrough.ino b/firmware/bench_tests/at_passthrough.ino
+new file mode 100644
+index 0000000..8fc033e
+--- /dev/null
++++ b/firmware/bench_tests/at_passthrough.ino
+@@ -0,0 +1,144 @@
++/*
++ * at_passthrough.ino - bench test for the A7670E 4G module (run this BEFORE the main firmware).
++ *
++ * Open the Serial Monitor at 115200 baud (any line ending). Everything you type goes to the modem
++ * as an AT command; everything the modem says is printed. Lines starting with # are helper commands:
++ *
++ *   #test         run AT, ATI, AT+CPIN?, AT+CSQ, AT+CEREG?, AT+CGATT? and explain each result
++ *   #apns         list the Bangladesh operator APNs
++ *   #apn gp|robi|bl|<name>   set the PDP context APN (gp = gpinternet, robi = internet, bl = blweb)
++ *   #pwr          power-on pulse on PWRKEY (GPIO4)         #off   power-off pulse (3 s)
++ *   #help         this list
++ *
++ * Wiring: modem TX -> GPIO26, modem RX <- GPIO27, PWRKEY -> GPIO4 (115200 baud). Same as the main firmware.
++ * Set PWRKEY_ACTIVE_HIGH to 0 if PWRKEY is wired straight to the module (active LOW).
++ */
++#define PWRKEY_ACTIVE_HIGH 1
++
++static const uint8_t PIN_MODEM_RX = 26, PIN_MODEM_TX = 27, PIN_PWRKEY = 4;
++#define SerialAT Serial1
++#if PWRKEY_ACTIVE_HIGH
++#define PWRKEY_ASSERT HIGH
++#define PWRKEY_IDLE LOW
++#else
++#define PWRKEY_ASSERT LOW
++#define PWRKEY_IDLE HIGH
++#endif
++
++String lineBuf;
++
++void pwrkey(uint32_t ms) {
++  digitalWrite(PIN_PWRKEY, PWRKEY_ASSERT);
++  delay(ms);
++  digitalWrite(PIN_PWRKEY, PWRKEY_IDLE);
++}
++
++// Send one command and collect the reply until OK / ERROR / timeout. Returns the raw reply.
++String at(const String& cmd, uint32_t timeoutMs = 3000) {
++  while (SerialAT.available()) SerialAT.read();
++  SerialAT.print(cmd);
++  SerialAT.print("\r\n");
++  String rsp;
++  uint32_t t0 = millis();
++  while (millis() - t0 < timeoutMs) {
++    while (SerialAT.available()) rsp += (char)SerialAT.read();
++    if (rsp.indexOf("\r\nOK\r\n") >= 0 || rsp.indexOf("ERROR") >= 0) break;
++    delay(5);
++  }
++  rsp.trim();
++  return rsp;
++}
++
++void report(const char* label, const String& cmd, const String& rsp, const String& verdict) {
++  Serial.printf("\n[%s]  > %s\n%s\n", label, cmd.c_str(), rsp.length() ? rsp.c_str() : "(no reply)");
++  Serial.printf("  => %s\n", verdict.c_str());
++}
++
++void runTests() {
++  Serial.println("\n===== A7670E bench test =====");
++  String r = at("AT", 1500);
++  bool ok = r.indexOf("OK") >= 0;
++  report("1 AT", "AT", r, ok ? "PASS: modem answers" : "FAIL: no answer. Check power (5 V / 2 A), TX/RX not swapped, baud 115200, try #pwr");
++  if (!ok) return;
++
++  r = at("ATI");
++  report("2 ATI", "ATI", r, r.indexOf("A7670") >= 0 ? "PASS: SIMCom A7670 identified" : "CHECK: unexpected module name");
++
++  r = at("AT+CPIN?");
++  report("3 SIM", "AT+CPIN?", r, r.indexOf("READY") >= 0 ? "PASS: SIM ready"
++         : r.indexOf("SIM PIN") >= 0 ? "FAIL: SIM needs a PIN (set SIM_PIN in config.h)" : "FAIL: no SIM / badly seated");
++
++  r = at("AT+CSQ");
++  int p = r.indexOf("+CSQ:");
++  String v = "CHECK";
++  if (p >= 0) {
++    int q = r.substring(p + 5).toInt();
++    if (q == 99) v = "FAIL: signal unknown (antenna connected?)";
++    else v = "signal " + String(-113 + 2 * q) + " dBm, " + String(q >= 15 ? "PASS: good" : q >= 10 ? "OK: marginal" : "WEAK: move the antenna");
++  }
++  report("4 Signal", "AT+CSQ", r, v);
++
++  r = at("AT+CEREG?");
++  p = r.indexOf("+CEREG:");
++  v = "CHECK";
++  if (p >= 0) {
++    int comma = r.indexOf(',', p);
++    int stat = comma >= 0 ? r.substring(comma + 1).toInt() : -1;
++    v = stat == 1 ? "PASS: registered on 4G (home)" : stat == 5 ? "PASS: registered on 4G (roaming)"
++      : stat == 2 ? "WAIT: still searching for a network" : stat == 3 ? "FAIL: registration denied" : "FAIL: not registered (stat=" + String(stat) + ")";
++  }
++  report("5 4G reg", "AT+CEREG?", r, v);
++
++  r = at("AT+CGATT?");
++  report("6 Data attach", "AT+CGATT?", r, r.indexOf("+CGATT: 1") >= 0 ? "PASS: attached to packet data" : "FAIL: not attached (check APN with #apns / #apn)");
++
++  r = at("AT+CGDCONT?");
++  report("info APN", "AT+CGDCONT?", r, "the APN in context 1 must match your SIM operator");
++  r = at("AT+COPS?");
++  report("info Operator", "AT+COPS?", r, "current operator");
++  Serial.println("\n===== done =====");
++}
++
++void printApns() {
++  Serial.println("\nBangladesh APNs:\n  gp   = gpinternet  (Grameenphone)\n  robi = internet    (Robi / Airtel)\n  bl   = blweb       (Banglalink)\nUse: #apn gp   (or #apn <any-apn>)");
++}
++
++void setApn(String arg) {
++  arg.trim();
++  String apn = arg == "gp" ? "gpinternet" : arg == "robi" ? "internet" : arg == "bl" ? "blweb" : arg;
++  if (!apn.length()) { Serial.println("usage: #apn gp|robi|bl|<name>"); return; }
++  String r = at("AT+CGDCONT=1,\"IP\",\"" + apn + "\"");
++  Serial.printf("\nAPN set to \"%s\": %s\n", apn.c_str(), r.c_str());
++  Serial.println("Now run #test (or AT+CGATT=1 then AT+CGATT?).");
++}
++
++void handleLine(String line) {
++  line.trim();
++  if (!line.length()) return;
++  if (line[0] != '#') { SerialAT.print(line); SerialAT.print("\r\n"); return; }   // plain passthrough
++  if (line == "#test") runTests();
++  else if (line == "#apns") printApns();
++  else if (line.startsWith("#apn")) setApn(line.substring(4));
++  else if (line == "#pwr") { Serial.println("PWRKEY power-on pulse..."); pwrkey(1200); }
++  else if (line == "#off") { Serial.println("PWRKEY power-off pulse..."); pwrkey(3000); }
++  else Serial.println("#test | #apns | #apn gp|robi|bl|<name> | #pwr | #off | or type any AT command");
++}
++
++void setup() {
++  Serial.begin(115200);
++  pinMode(PIN_PWRKEY, OUTPUT);
++  digitalWrite(PIN_PWRKEY, PWRKEY_IDLE);
++  SerialAT.begin(115200, SERIAL_8N1, PIN_MODEM_RX, PIN_MODEM_TX);
++  delay(500);
++  Serial.println("\nA7670E AT passthrough ready. Type #test for the full check, or any AT command.");
++  Serial.println("If the modem is silent, type #pwr to power it on and wait ~10 s.");
++}
++
++void loop() {
++  while (SerialAT.available()) Serial.write(SerialAT.read());          // modem -> PC
++  while (Serial.available()) {                                          // PC -> modem (line based)
++    char c = (char)Serial.read();
++    if (c == '\n' || c == '\r') { handleLine(lineBuf); lineBuf = ""; }
++    else lineBuf += c;
++  }
++}
+diff --git a/firmware/bus_tracker/bus_tracker.ino b/firmware/bus_tracker/bus_tracker.ino
+new file mode 100644
+index 0000000..7d8415c
+--- /dev/null
++++ b/firmware/bus_tracker/bus_tracker.ino
+@@ -0,0 +1,378 @@
++/*
++ * City Bus Tracker - ESP32 + SIMCom A7670E (4G) + u-blox NEO-6M firmware   (EEE 4518, Team 504)
++ *
++ * Posts GPS fixes to https://<SERVER>/api/ingest/ as JSON:
++ *   {"bus_id":"BUS-01","lat":..,"lng":..,"speed":km/h,"heading":deg,"fix_time":"YYYY-MM-DDTHH:MM:SSZ"}
++ *
++ * Wiring (ESP32 pins)
++ *   NEO-6M : TX -> GPIO16 (RX2), RX <- GPIO17 (TX2), 9600 baud, 3.3 V
++ *   A7670E : modem TX -> GPIO26, modem RX <- GPIO27, 115200 baud, PWRKEY on GPIO4
++ *   LED    : GPIO2 -> 330 ohm -> LED -> GND (the DevKit's blue LED is also on GPIO2)
++ *   Power  : the A7670E needs a solid 5 V supply that can deliver 2 A peaks (use a buck converter from the
++ *            bus 12/24 V line, never the ESP32's 3V3 pin).
++ *
++ * Libraries (Arduino Library Manager / GitHub):
++ *   - lewisxhe/TinyGSM-fork   (the fork with A76xx support)   https://github.com/lewisxhe/TinyGSM-fork
++ *   - TinyGPSPlus by Mikal Hart
++ *   Board: "ESP32 Dev Module" (arduino-esp32 core 2.x or 3.x; both watchdog APIs are handled below).
++ *
++ * LED (GPIO2): fast blink 200 ms = looking for a GPS fix | slow blink 1000 ms = connecting to 4G/GPRS
++ *              or posting is failing | solid ON = GPS locked and posting normally.
++ *
++ * NOTE ON THE TINYGSM MODEM DEFINE: the brief asked for TINY_GSM_MODEM_A7670, but in this fork that define
++ * has NO TinyGsmClientSecure (its header says "use the A76XXSSL modem for a secure client"). The
++ * TINY_GSM_MODEM_A76XXSSL define below covers the A7670E and provides TinyGsmClientSecure for HTTPS.
++ */
++#if __has_include("config.h")
++#include "config.h"
++#else
++#error "config.h not found: copy config_template.h to config.h and fill in APN, BUS_ID and API_KEY."
++#endif
++
++#define TINY_GSM_MODEM_A76XXSSL
++#define TINY_GSM_RX_BUFFER 1024
++#include <TinyGsmClient.h>
++#include <TinyGPSPlus.h>
++#include <esp_task_wdt.h>
++#include "fix_buffer.h"
++
++// ------------------------------------------------------------------ pins & constants
++static const uint8_t  PIN_GPS_RX = 16, PIN_GPS_TX = 17;       // Serial2 <- NEO-6M
++static const uint8_t  PIN_MODEM_RX = 26, PIN_MODEM_TX = 27;   // Serial1 <-> A7670E
++static const uint8_t  PIN_PWRKEY = 4, PIN_LED = 2;
++static const uint32_t GPS_BAUD = 9600, MODEM_BAUD = 115200;
++
++static const uint8_t  BUFFER_CAPACITY      = 50;       // store-and-forward points
++static const uint32_t WDT_TIMEOUT_S        = 30;
++static const uint8_t  MODEM_RESET_EVERY    = 3;        // hard-reset the modem after 3, 6, 9 consecutive failures
++static const uint8_t  RESTART_AFTER        = 10;       // ESP.restart() after 10
++static const uint32_t NETWORK_WAIT_MS      = 60000UL;  // wait for 4G registration at start-up
++static const uint32_t NET_LOSS_RESET_MS    = 300000UL; // never registered for 5 min -> reset modem (max once per 5 min)
++static const uint32_t CONNECT_TIMEOUT_S    = 12;
++static const uint32_t RESPONSE_TIMEOUT_MS  = 10000UL;
++static const uint32_t GPS_HEALTHY_MS       = 10000UL;  // "GPS locked" for the LED if a good fix was seen this recently
++
++#define SerialGPS Serial2
++#define SerialAT  Serial1
++
++#if PWRKEY_ACTIVE_HIGH
++#define PWRKEY_ASSERT HIGH
++#define PWRKEY_IDLE   LOW
++#else
++#define PWRKEY_ASSERT LOW
++#define PWRKEY_IDLE   HIGH
++#endif
++
++#define LOG(...) do { Serial.printf(__VA_ARGS__); Serial.println(); } while (0)
++
++// ------------------------------------------------------------------ globals
++TinyGsm              modem(SerialAT);
++TinyGsmClientSecure  client(modem);
++TinyGPSPlus          gps;
++
++static RingBuffer<GpsFix, BUFFER_CAPACITY> outbox;
++
++static bool     wdtOn = false;
++static bool     netReady = false;            // registered + data session up
++static uint8_t  failures = 0;                // consecutive failed posts while the network was up
++static uint32_t nextAttemptMs = 0;
++static uint32_t lastGoodFixMs = 0;
++static uint32_t lastSampleMs = 0, lastSampleEpoch = 0;
++static bool     haveSample = false;
++static float    lastHeading = 0;
++static uint32_t netLostSinceMs = 0, lastNetResetMs = 0;
++static uint32_t lastStatusMs = 0;
++
++// ------------------------------------------------------------------ watchdog (core 2.x and 3.x APIs)
++static void wdtAdd() { esp_task_wdt_add(NULL); wdtOn = true; }
++static void wdtDelete() { esp_task_wdt_delete(NULL); wdtOn = false; }
++static void wdtInit() {
++#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
++  esp_task_wdt_config_t cfg;
++  memset(&cfg, 0, sizeof(cfg));
++  cfg.timeout_ms = WDT_TIMEOUT_S * 1000UL;
++  cfg.idle_core_mask = 0;                    // only watch our loop task, not the idle tasks
++  cfg.trigger_panic = true;                  // a hang -> panic -> reboot
++  if (esp_task_wdt_reconfigure(&cfg) != ESP_OK) esp_task_wdt_init(&cfg);
++#else
++  esp_task_wdt_init(WDT_TIMEOUT_S, true);
++#endif
++  wdtAdd();
++}
++static inline void wdtFeed() { if (wdtOn) esp_task_wdt_reset(); }
++
++// Some TinyGSM calls (modem init, attach) block for many seconds but are bounded by their own timeouts.
++// Suspend the 30 s watchdog around them so a slow-but-healthy modem does not cause a reboot loop.
++struct WdtPause {
++  bool was;
++  WdtPause() : was(wdtOn) { if (was) wdtDelete(); }
++  ~WdtPause() { if (was) wdtAdd(); }
++};
++
++// ------------------------------------------------------------------ GPS
++static void readGps() { while (SerialGPS.available()) gps.encode((char)SerialGPS.read()); }
++
++// Build a GpsFix from the NEO-6M if it passes the quality gate (valid, < 3 s old, HDOP < 3.0).
++static bool currentFix(GpsFix& f) {
++  if (!fixQualityOk(gps.location.isValid(), gps.location.age(), gps.hdop.isValid(), gps.hdop.hdop())) return false;
++  if (!gps.date.isValid() || !gps.time.isValid() || gps.date.year() < 2024) return false;   // clock not set yet
++  float v = gps.speed.isValid() ? (float)gps.speed.kmph() : 0.0f;
++  if (isMoving(v) && gps.course.isValid()) lastHeading = (float)gps.course.deg();            // course is noise when parked
++  f.lat = gps.location.lat();
++  f.lng = gps.location.lng();
++  f.speedKmh = v;
++  f.heading = lastHeading;
++  f.epoch = unixFromUtc(gps.date.year(), gps.date.month(), gps.date.day(),
++                        gps.time.hour(), gps.time.minute(), gps.time.second());
++  return true;
++}
++
++// Adaptive reporting: every 5 s while moving (> 3 km/h), every 45 s when parked. Samples go into the
++// ring buffer first; the uplink drains it oldest-first, so live data and backlog share one code path.
++static void sampleGps() {
++  GpsFix f;
++  if (!currentFix(f)) return;
++  lastGoodFixMs = millis();
++  if (haveSample && f.epoch == lastSampleEpoch) return;                           // same GPS second
++  if (haveSample && millis() - lastSampleMs < reportIntervalMs(f.speedKmh)) return;
++  haveSample = true;
++  lastSampleMs = millis();
++  lastSampleEpoch = f.epoch;
++  if (outbox.push(f)) LOG("buffer full: dropped oldest point (%lu dropped so far)", (unsigned long)outbox.dropped());
++}
++
++// ------------------------------------------------------------------ LED (GPIO2)
++enum LedMode { LED_GPS_SEARCH, LED_NET_CONNECT, LED_OK };
++static LedMode ledMode() {
++  if (!netReady || failures > 0) return LED_NET_CONNECT;                                   // slow blink
++  if (lastGoodFixMs == 0 || millis() - lastGoodFixMs > GPS_HEALTHY_MS) return LED_GPS_SEARCH;  // fast blink
++  return LED_OK;                                                                           // solid
++}
++static void ledUpdate() {
++  static uint32_t last = 0;
++  static bool on = false;
++  LedMode m = ledMode();
++  if (m == LED_OK) { digitalWrite(PIN_LED, HIGH); on = true; return; }
++  uint32_t half = (m == LED_GPS_SEARCH) ? 200UL : 1000UL;
++  if (millis() - last >= half) { last = millis(); on = !on; digitalWrite(PIN_LED, on); }
++}
++
++// Wait `ms` while keeping the watchdog fed, the GPS parsed, samples buffered and the LED blinking.
++static void pump(uint32_t ms) {
++  uint32_t t0 = millis();
++  do {
++    wdtFeed();
++    readGps();
++    sampleGps();
++    ledUpdate();
++    delay(5);
++  } while (millis() - t0 < ms);
++}
++
++// ------------------------------------------------------------------ modem power / bring-up
++static void pwrkeyPulse(uint32_t ms) {
++  digitalWrite(PIN_PWRKEY, PWRKEY_ASSERT);
++  pump(ms);
++  digitalWrite(PIN_PWRKEY, PWRKEY_IDLE);
++}
++
++static bool waitForAT(uint32_t totalMs) {
++  uint32_t t0 = millis();
++  while (millis() - t0 < totalMs) {
++    wdtFeed();
++    if (modem.testAT(1000)) return true;
++    ledUpdate();
++  }
++  return false;
++}
++
++static void modemPowerOn() {
++  LOG("modem: PWRKEY power-on pulse");
++  pwrkeyPulse(1200);
++  pump(2000);
++  waitForAT(20000);
++}
++
++// Hard restart via PWRKEY: long press = power off, short press = power on.
++static void modemHardReset() {
++  LOG("modem: HARD RESET via PWRKEY");
++  netReady = false;
++  pwrkeyPulse(3000);       // >= 2.5 s powers the A7670E off
++  pump(4000);
++  pwrkeyPulse(1200);       // power back on
++  pump(3000);
++  waitForAT(20000);
++}
++
++// Start the UART, make sure the modem answers, init, register on 4G, open the data session.
++static bool modemBringUp() {
++  SerialAT.begin(MODEM_BAUD, SERIAL_8N1, PIN_MODEM_RX, PIN_MODEM_TX);
++  if (!waitForAT(2000)) modemPowerOn();
++  WdtPause pause;                                  // init/attach below are long but self-limiting
++  if (!modem.testAT(5000)) { LOG("modem: no AT response"); return false; }
++  if (!modem.init(SIM_PIN)) { LOG("modem: init failed (SIM missing / locked?)"); return false; }
++  LOG("modem: %s", modem.getModemInfo().c_str());
++
++  uint32_t t0 = millis();
++  while (!modem.isNetworkConnected()) {
++    if (millis() - t0 > NETWORK_WAIT_MS) { LOG("modem: no 4G registration"); return false; }
++    readGps(); sampleGps(); ledUpdate(); delay(250);
++  }
++  LOG("modem: registered, signal CSQ=%d", (int)modem.getSignalQuality());
++  if (!modem.gprsConnect(APN, GPRS_USER, GPRS_PASS)) { LOG("modem: GPRS attach failed (APN %s)", APN); return false; }
++  netReady = true;
++  LOG("modem: data session up");
++  return true;
++}
++
++// ------------------------------------------------------------------ uplink
++static void onPostFailure() {
++  failures++;
++  nextAttemptMs = millis() + retryDelayMs(failures);
++  LOG("post failed (%u consecutive), retry in %lu ms", failures, (unsigned long)retryDelayMs(failures));
++  if (failures >= RESTART_AFTER) {
++    LOG("%u consecutive failures: restarting ESP32", failures);
++    delay(100);
++    ESP.restart();
++  } else if (failures % MODEM_RESET_EVERY == 0) {
++    modemHardReset();
++    modemBringUp();
++  }
++}
++
++// True when a data session is ready. A dead zone (not registered) is NOT counted as an HTTP failure,
++// so the ring buffer keeps filling instead of the ESP32 rebooting and losing it.
++static bool ensureData() {
++  if (!modem.isNetworkConnected()) {
++    netReady = false;
++    if (netLostSinceMs == 0) netLostSinceMs = millis();
++    if (millis() - netLostSinceMs > NET_LOSS_RESET_MS && millis() - lastNetResetMs > NET_LOSS_RESET_MS) {
++      lastNetResetMs = millis();
++      LOG("no 4G for %lu s: resetting modem", (unsigned long)((millis() - netLostSinceMs) / 1000));
++      modemHardReset();
++      modemBringUp();
++    }
++    nextAttemptMs = millis() + 5000;
++    return false;
++  }
++  netLostSinceMs = 0;
++  if (!modem.isGprsConnected()) {
++    WdtPause pause;
++    if (!modem.gprsConnect(APN, GPRS_USER, GPRS_PASS)) { netReady = false; onPostFailure(); return false; }
++  }
++  netReady = true;
++  return true;
++}
++
++// One HTTPS POST. The request is written in a single send; only the status line is read.
++static PostOutcome postFix(const GpsFix& f, int& status) {
++  status = -1;
++  char body[220];
++  int bl = buildPayload(body, sizeof(body), BUS_ID, f);
++  if (bl <= 0 || bl >= (int)sizeof(body)) return POST_DROP;
++  char req[520];
++  int rl = snprintf(req, sizeof(req),
++                    "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: bus-tracker-esp32/1.0\r\n"
++                    "X-API-Key: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
++                    "Connection: close\r\n\r\n%s",
++                    SERVER_PATH, SERVER, API_KEY, bl, body);
++  if (rl <= 0 || rl >= (int)sizeof(req)) return POST_DROP;
++
++  wdtFeed();
++  if (!client.connect(SERVER, PORT, CONNECT_TIMEOUT_S)) { client.stop(); return POST_RETRY; }   // <= 12 s
++  client.write((const uint8_t*)req, (size_t)rl);
++
++  char line[48];
++  uint8_t n = 0;
++  bool gotLine = false;
++  uint32_t t0 = millis();
++  while (!gotLine && millis() - t0 < RESPONSE_TIMEOUT_MS) {                                      // <= 10 s
++    while (client.available()) {
++      int c = client.read();
++      if (c < 0) break;
++      if (c == '\n') { gotLine = true; break; }
++      if (c != '\r' && n < sizeof(line) - 1) line[n++] = (char)c;
++    }
++    if (!gotLine) {
++      if (!client.connected() && !client.available()) break;
++      pump(20);
++    }
++  }
++  line[n] = 0;
++  client.stop();
++  status = parseHttpStatus(line);
++  return classifyStatus(status);
++}
++
++// Send the OLDEST buffered point (chronological order). One point per call keeps the loop responsive.
++static void serviceUplink() {
++  if (outbox.empty()) return;
++  if ((int32_t)(millis() - nextAttemptMs) < 0) return;
++  if (!ensureData()) return;
++
++  GpsFix f;
++  if (!outbox.peek(f)) return;
++  uint32_t seq = outbox.headSeq();                     // new samples may arrive while we post
++  int status;
++  PostOutcome r = postFix(f, status);
++
++  switch (r) {
++    case POST_OK:
++      outbox.popIfHead(seq);
++      failures = 0;
++      nextAttemptMs = 0;
++      LOG("posted OK (%d), %u still buffered", status, outbox.size());
++      break;
++    case POST_DROP:                                    // 400/401/...: retrying can never succeed
++      outbox.popIfHead(seq);
++      failures = 0;
++      LOG("server rejected point (%d): dropped. Check BUS_ID / API_KEY if this repeats.", status);
++      break;
++    case POST_THROTTLED:                               // 429: server is fine, just slow down
++      failures = 0;
++      nextAttemptMs = millis() + 10000UL;
++      LOG("throttled (429), waiting 10 s");
++      break;
++    case POST_RETRY:
++      onPostFailure();
++      break;
++  }
++}
++
++// ------------------------------------------------------------------ Arduino entry points
++void setup() {
++  Serial.begin(115200);
++  pinMode(PIN_LED, OUTPUT);
++  pinMode(PIN_PWRKEY, OUTPUT);
++  digitalWrite(PIN_PWRKEY, PWRKEY_IDLE);
++  SerialGPS.setRxBufferSize(1024);                     // keeps NMEA safe during slow modem calls
++  SerialGPS.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
++  wdtInit();
++  LOG("bus tracker %s starting, server %s", BUS_ID, SERVER);
++
++  uint8_t bootFailures = 0;
++  while (!modemBringUp()) {                            // slow LED blink while connecting
++    bootFailures++;
++    if (bootFailures >= RESTART_AFTER) ESP.restart();
++    if (bootFailures % MODEM_RESET_EVERY == 0) modemHardReset();
++    pump(3000);
++  }
++}
++
++void loop() {
++  wdtFeed();
++  readGps();
++  sampleGps();
++  ledUpdate();
++  serviceUplink();
++
++  if (millis() - lastStatusMs > 10000UL) {
++    lastStatusMs = millis();
++    LOG("gps sats=%u hdop=%.1f fix=%s | buffered=%u dropped=%lu fails=%u net=%s",
++        (unsigned)(gps.satellites.isValid() ? gps.satellites.value() : 0),
++        gps.hdop.isValid() ? gps.hdop.hdop() : 99.9,
++        (lastGoodFixMs && millis() - lastGoodFixMs < GPS_HEALTHY_MS) ? "OK" : "none",
++        outbox.size(), (unsigned long)outbox.dropped(), failures, netReady ? "up" : "down");
++  }
++  delay(5);
++}
+diff --git a/firmware/bus_tracker/config_template.h b/firmware/bus_tracker/config_template.h
+new file mode 100644
+index 0000000..f304a83
+--- /dev/null
++++ b/firmware/bus_tracker/config_template.h
+@@ -0,0 +1,26 @@
++/*
++ * config_template.h  ->  copy this file to  config.h  (same folder) and fill in the values.
++ * config.h is listed in .gitignore, so your bus API key is never pushed to GitHub.
++ */
++#pragma once
++
++// ---- Mobile data (Bangladesh): Grameenphone "gpinternet", Robi "internet", Banglalink "blweb"
++#define APN        "gpinternet"
++#define GPRS_USER  ""
++#define GPRS_PASS  ""
++#define SIM_PIN    ""            // leave "" if the SIM has no PIN
++
++// ---- Tracker server (Render). HTTPS only, so PORT stays 443.
++#define SERVER       "bus-tracker-w448.onrender.com"
++#define PORT         443
++#define SERVER_PATH  "/api/ingest/"
++
++// ---- Identity of THIS bus. BUS_ID must equal Bus.code in the database (e.g. BUS-01) and
++//      API_KEY is the key printed by `python manage.py seed_data` (or shown in /admin/ > Buses).
++#define BUS_ID   "BUS-01"
++#define API_KEY  "PASTE-THE-BUS-API-KEY-HERE"
++
++// ---- PWRKEY wiring of the A7670E board on GPIO4
++//   1 = GPIO4 drives PWRKEY through a transistor (LilyGO T-A7670E style): pulse HIGH to press the "button"
++//   0 = GPIO4 is wired straight to the module's PWRKEY pin: pulse LOW
++#define PWRKEY_ACTIVE_HIGH  1
+diff --git a/firmware/bus_tracker/fix_buffer.h b/firmware/bus_tracker/fix_buffer.h
+new file mode 100644
+index 0000000..57790e8
+--- /dev/null
++++ b/firmware/bus_tracker/fix_buffer.h
+@@ -0,0 +1,153 @@
++/*
++ * fix_buffer.h - hardware-independent logic for the bus tracker firmware.
++ *
++ * Nothing in here touches Arduino, so the same code is unit-tested on a PC:
++ *     g++ -std=c++17 -Wall -Wextra firmware/tests/test_logic.cpp -o test_logic && ./test_logic
++ */
++#pragma once
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++// ------------------------------------------------------------------ one GPS sample
++struct GpsFix {
++  double   lat;
++  double   lng;
++  float    speedKmh;
++  float    heading;     // degrees, 0 = north
++  uint32_t epoch;       // Unix seconds, UTC, from the GPS clock (NOT the ESP32 clock)
++};
++
++// ------------------------------------------------------------------ fix quality gate
++// Rejects a fix unless it is valid, fresher than 3 s and has HDOP < 3.0.
++inline bool fixQualityOk(bool locationValid, uint32_t locationAgeMs, bool hdopValid, double hdop) {
++  if (!locationValid) return false;
++  if (locationAgeMs >= 3000UL) return false;
++  if (!hdopValid || !(hdop < 3.0)) return false;   // !(x < 3) also rejects NaN
++  return true;
++}
++
++// ------------------------------------------------------------------ adaptive reporting interval
++inline bool isMoving(float speedKmh) { return speedKmh > 3.0f; }
++inline uint32_t reportIntervalMs(float speedKmh) { return isMoving(speedKmh) ? 5000UL : 45000UL; }
++
++// ------------------------------------------------------------------ time helpers (no TZ / mktime)
++// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
++inline int32_t daysFromCivil(int32_t y, uint32_t m, uint32_t d) {
++  y -= m <= 2;
++  const int32_t era = (y >= 0 ? y : y - 399) / 400;
++  const uint32_t yoe = (uint32_t)(y - era * 400);
++  const uint32_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
++  const uint32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++  return era * 146097 + (int32_t)doe - 719468;
++}
++
++inline uint32_t unixFromUtc(int year, int month, int day, int hour, int minute, int second) {
++  int64_t days = daysFromCivil(year, (uint32_t)month, (uint32_t)day);
++  return (uint32_t)(days * 86400LL + hour * 3600L + minute * 60L + second);
++}
++
++// "YYYY-MM-DDTHH:MM:SSZ" (needs out[21] or larger)
++inline void formatIso8601(uint32_t epoch, char* out, size_t cap) {
++  uint32_t days = epoch / 86400UL, rem = epoch % 86400UL;
++  int64_t z = (int64_t)days + 719468;
++  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
++  uint32_t doe = (uint32_t)(z - era * 146097);
++  uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
++  int64_t y = (int64_t)yoe + era * 400;
++  uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++  uint32_t mp = (5 * doy + 2) / 153;
++  uint32_t d = doy - (153 * mp + 2) / 5 + 1;
++  uint32_t m = mp < 10 ? mp + 3 : mp - 9;
++  if (m <= 2) y += 1;
++  snprintf(out, cap, "%04d-%02u-%02uT%02u:%02u:%02uZ", (int)y, (unsigned)m, (unsigned)d,
++           (unsigned)(rem / 3600), (unsigned)((rem % 3600) / 60), (unsigned)(rem % 60));
++}
++
++// ------------------------------------------------------------------ JSON for POST /api/ingest/
++// {"bus_id":"BUS-01","lat":23.963150,"lng":90.381220,"speed":22.4,"heading":180.0,"fix_time":"2026-11-28T10:15:30Z"}
++// speed is clamped to the server's 0..120 km/h rule, heading to 0..360.
++inline int buildPayload(char* out, size_t cap, const char* busId, const GpsFix& f) {
++  float sp = f.speedKmh < 0 ? 0 : (f.speedKmh > 120.0f ? 120.0f : f.speedKmh);
++  float hd = f.heading < 0 ? 0 : (f.heading > 360.0f ? 360.0f : f.heading);
++  char iso[24];
++  formatIso8601(f.epoch, iso, sizeof(iso));
++  return snprintf(out, cap,
++                  "{\"bus_id\":\"%s\",\"lat\":%.6f,\"lng\":%.6f,\"speed\":%.1f,\"heading\":%.1f,\"fix_time\":\"%s\"}",
++                  busId, f.lat, f.lng, (double)sp, (double)hd, iso);
++}
++
++// ------------------------------------------------------------------ HTTP status handling
++inline int parseHttpStatus(const char* line) {          // "HTTP/1.1 201 Created" -> 201, else -1
++  if (strncmp(line, "HTTP/", 5) != 0) return -1;
++  const char* sp = strchr(line, ' ');
++  if (!sp) return -1;
++  int code = atoi(sp + 1);
++  return (code >= 100 && code <= 599) ? code : -1;
++}
++
++enum PostOutcome {
++  POST_OK,          // 2xx: stored
++  POST_DROP,        // 4xx the server will never accept (bad key / data / off-route): discard the point
++  POST_THROTTLED,   // 429: keep the point, wait, NOT a connectivity failure
++  POST_RETRY        // timeout, no response, 408, 5xx (incl. Render waking up): keep the point, count a failure
++};
++inline PostOutcome classifyStatus(int status) {
++  if (status >= 200 && status < 300) return POST_OK;
++  if (status == 429) return POST_THROTTLED;
++  if (status == 408) return POST_RETRY;
++  if (status >= 400 && status < 500) return POST_DROP;
++  return POST_RETRY;                                    // 5xx, 3xx and -1 (no / garbled response)
++}
++
++// ------------------------------------------------------------------ store-and-forward ring buffer
++// Circular, fixed size, oldest-first. When full the OLDEST point is overwritten, so the newest
++// positions always survive a long dead zone. Every element has a sequence number so a sender that
++// copied the head, posted it (taking seconds) and meanwhile saw new points arrive can still tell
++// whether "its" point is still the head before popping it.
++template <typename T, uint8_t N>
++class RingBuffer {
++ public:
++  RingBuffer() : head_(0), count_(0), headSeq_(0), dropped_(0) {}
++
++  bool push(const T& v) {                      // returns true if the oldest point had to be dropped
++    bool overwrote = false;
++    if (count_ == N) {
++      head_ = (uint8_t)((head_ + 1) % N);
++      headSeq_++;
++      dropped_++;
++      count_--;
++      overwrote = true;
++    }
++    data_[(head_ + count_) % N] = v;
++    count_++;
++    return overwrote;
++  }
++  bool peek(T& out) const {                    // copy of the oldest point
++    if (count_ == 0) return false;
++    out = data_[head_];
++    return true;
++  }
++  bool popIfHead(uint32_t seq) {               // remove the head only if it is still the point we sent
++    if (count_ == 0 || seq != headSeq_) return false;
++    head_ = (uint8_t)((head_ + 1) % N);
++    headSeq_++;
++    count_--;
++    return true;
++  }
++  uint32_t headSeq() const { return headSeq_; }
++  uint8_t  size() const { return count_; }
++  bool     empty() const { return count_ == 0; }
++  uint32_t dropped() const { return dropped_; }
++
++ private:
++  T        data_[N];
++  uint8_t  head_, count_;
++  uint32_t headSeq_, dropped_;
++};
++
++// ------------------------------------------------------------------ retry back-off (ms)
++inline uint32_t retryDelayMs(uint8_t consecutiveFailures) {
++  uint32_t d = 3000UL * (consecutiveFailures ? consecutiveFailures : 1);
++  return d > 20000UL ? 20000UL : d;
++}
+diff --git a/firmware/tests/test_logic.cpp b/firmware/tests/test_logic.cpp
+new file mode 100644
+index 0000000..d143083
+--- /dev/null
++++ b/firmware/tests/test_logic.cpp
+@@ -0,0 +1,100 @@
++// Host-side unit tests for bus_tracker/fix_buffer.h
++//   g++ -std=c++17 -Wall -Wextra -I firmware/bus_tracker firmware/tests/test_logic.cpp -o /tmp/test_logic && /tmp/test_logic
++#include <math.h>
++#include <time.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string>
++#include "fix_buffer.h"
++
++static int failures = 0;
++#define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\n", __LINE__, #cond); failures++; } } while (0)
++
++static GpsFix fx(uint32_t t) { return GpsFix{23.9, 90.4, 20.0f, 180.0f, t}; }
++
++int main() {
++  // --- quality gate
++  CHECK(fixQualityOk(true, 0, true, 1.2));
++  CHECK(!fixQualityOk(false, 0, true, 1.2));
++  CHECK(!fixQualityOk(true, 3000, true, 1.2));      // age >= 3000
++  CHECK(fixQualityOk(true, 2999, true, 1.2));
++  CHECK(!fixQualityOk(true, 100, true, 3.0));       // hdop >= 3.0
++  CHECK(fixQualityOk(true, 100, true, 2.99));
++  CHECK(!fixQualityOk(true, 100, false, 1.0));
++  CHECK(!fixQualityOk(true, 100, true, NAN));
++
++  // --- adaptive interval
++  CHECK(reportIntervalMs(3.01f) == 5000);
++  CHECK(reportIntervalMs(3.0f) == 45000);           // "> 3.0" is moving, 3.0 itself is parked
++  CHECK(reportIntervalMs(0.0f) == 45000);
++
++  // --- time: compare with the C library over many dates (incl. leap days, century rules)
++  int ys[] = {2000, 2024, 2026, 2028, 2100};
++  for (int y : ys) for (int mo = 1; mo <= 12; mo++) for (int d : {1, 15, 28}) {
++    struct tm t = {}; t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = d; t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 58;
++    time_t ref = timegm(&t);
++    if (ref > 0xFFFFFFFFLL) continue;
++    uint32_t mine = unixFromUtc(y, mo, d, 23, 59, 58);
++    CHECK(mine == (uint32_t)ref);
++    char iso[24]; formatIso8601(mine, iso, sizeof iso);
++    char want[24]; snprintf(want, sizeof want, "%04d-%02d-%02dT23:59:58Z", y, mo, d);
++    CHECK(std::string(iso) == want);
++  }
++  { char iso[24]; formatIso8601(unixFromUtc(2024, 2, 29, 0, 0, 0), iso, sizeof iso); CHECK(std::string(iso) == "2024-02-29T00:00:00Z"); }
++
++  // --- payload
++  { char b[200]; GpsFix f{23.96315, 90.38122, 22.44f, 180.0f, unixFromUtc(2026, 11, 28, 10, 15, 30)};
++    int n = buildPayload(b, sizeof b, "BUS-01", f);
++    CHECK(n > 0 && n < (int)sizeof b);
++    CHECK(std::string(b) == "{\"bus_id\":\"BUS-01\",\"lat\":23.963150,\"lng\":90.381220,\"speed\":22.4,\"heading\":180.0,\"fix_time\":\"2026-11-28T10:15:30Z\"}");
++    GpsFix g = f; g.speedKmh = 500; g.heading = -5; buildPayload(b, sizeof b, "BUS-01", g);
++    CHECK(std::string(b).find("\"speed\":120.0") != std::string::npos);
++    CHECK(std::string(b).find("\"heading\":0.0") != std::string::npos); }
++
++  // --- HTTP status parsing + classification
++  CHECK(parseHttpStatus("HTTP/1.1 201 Created") == 201);
++  CHECK(parseHttpStatus("HTTP/1.0 502 Bad Gateway") == 502);
++  CHECK(parseHttpStatus("garbage") == -1);
++  CHECK(parseHttpStatus("HTTP/1.1 abc") == -1);
++  CHECK(classifyStatus(201) == POST_OK);
++  CHECK(classifyStatus(400) == POST_DROP);
++  CHECK(classifyStatus(401) == POST_DROP);
++  CHECK(classifyStatus(429) == POST_THROTTLED);
++  CHECK(classifyStatus(408) == POST_RETRY);
++  CHECK(classifyStatus(502) == POST_RETRY);
++  CHECK(classifyStatus(-1) == POST_RETRY);
++
++  // --- ring buffer: chronological order, capacity 50, oldest dropped
++  { RingBuffer<GpsFix, 50> rb;
++    CHECK(rb.empty());
++    for (uint32_t i = 1; i <= 50; i++) CHECK(!rb.push(fx(i)));
++    CHECK(rb.size() == 50 && rb.dropped() == 0);
++    CHECK(rb.push(fx(51)));                          // overflow: drops t=1
++    CHECK(rb.push(fx(52)));                          // drops t=2
++    CHECK(rb.size() == 50 && rb.dropped() == 2);
++    GpsFix out; uint32_t prev = 0; int n = 0;
++    while (rb.peek(out)) { CHECK(out.epoch > prev); prev = out.epoch; if (n == 0) CHECK(out.epoch == 3);
++      CHECK(rb.popIfHead(rb.headSeq())); n++; }
++    CHECK(n == 50 && prev == 52 && rb.empty()); }
++
++  // --- ring buffer: head overwritten WHILE a post was in flight must not pop a newer, unsent point
++  { RingBuffer<GpsFix, 4> rb;
++    for (uint32_t i = 1; i <= 4; i++) rb.push(fx(i));
++    GpsFix sending; rb.peek(sending); uint32_t seq = rb.headSeq();   // posting t=1 ...
++    rb.push(fx(5));                                                  // ... buffer overflows, t=1 is gone
++    CHECK(!rb.popIfHead(seq));                                       // success arrives: must NOT pop t=2
++    GpsFix now; rb.peek(now); CHECK(now.epoch == 2 && rb.size() == 4);
++    // normal case still works
++    rb.peek(sending); seq = rb.headSeq(); CHECK(rb.popIfHead(seq)); rb.peek(now); CHECK(now.epoch == 3); }
++
++  // --- wrap-around over many cycles keeps order
++  { RingBuffer<GpsFix, 5> rb; uint32_t next = 1, expect = 1;
++    for (int round = 0; round < 200; round++) {
++      rb.push(fx(next++)); rb.push(fx(next++));
++      GpsFix o; if (rb.peek(o)) { CHECK(o.epoch >= expect); expect = o.epoch; rb.popIfHead(rb.headSeq()); expect++; } } }
++
++  CHECK(retryDelayMs(0) == 3000 && retryDelayMs(2) == 6000 && retryDelayMs(50) == 20000);
++
++  printf(failures ? "\n%d FAILURE(S)\n" : "all firmware logic tests passed\n", failures);
++  return failures ? 1 : 0;
++}
+diff --git a/tools/analyze_field_data.py b/tools/analyze_field_data.py
+new file mode 100644
+index 0000000..d21aad9
+--- /dev/null
++++ b/tools/analyze_field_data.py
+@@ -0,0 +1,431 @@
++#!/usr/bin/env python3
++"""
++analyze_field_data.py - thesis results for the City Bus Tracker field tests.
++
++Inputs
++  positions.csv  from the dashboard / GET /api/export/positions.csv
++                 (bus_code,lat,lng,speed,heading,fix_time,received_at,latency_s)
++  eta_log.csv    manual ground truth, one row per observation
++                 (bus_code,stop_name,distance_m,predicted_arrival,actual_arrival)
++                 timestamps as ISO-8601 or HH:MM:SS (use ONE style in a file)
++
++The 5 core metrics (targets from the thesis brief)
++  1. End-to-end latency            median / p90 of received_at - fix_time          target < 10 s
++  2. Packet delivery rate          received / expected points per trip             target >= 95 %
++  3. ETA accuracy                  MAE, median AE, p90 of |predicted - actual|     target < 120 s
++  4. 4G coverage gaps              where moving buses went silent for > 15 s
++  5. Algorithm comparison          live EMA-speed ETA vs historical segment-average ETA (from positions.csv)
++
++Outputs (default docs/charts/): latency_distribution.png, eta_error_vs_distance.png, coverage_gaps_map.html
++
++  python tools/analyze_field_data.py positions.csv eta_log.csv
++  python tools/analyze_field_data.py positions.csv            # metrics that need eta_log.csv are skipped
++  python tools/analyze_field_data.py --demo                   # SYNTHETIC data: shows the output format only
++Definitions used for the packet delivery rate and gaps are documented in docs/analysis_notes in the README.
++"""
++import argparse
++import json
++import math
++import random
++import sys
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++
++import matplotlib
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt   # noqa: E402
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT / "backend"))
++from buses import eta as E   # noqa: E402
++
++TARGET_LATENCY_S, TARGET_PDR, TARGET_ETA_S = 10.0, 95.0, 120.0
++GAP_S = 15.0
++MOVING_KMH = 3.0
++MOVING_INTERVAL_S, PARKED_INTERVAL_S = 5.0, 45.0     # firmware reporting intervals
++
++
++# ----------------------------------------------------------------------------- loading
++def load_positions(path):
++    df = pd.read_csv(path)
++    need = {"lat", "lng", "speed", "fix_time", "received_at"}
++    if not need <= set(df.columns):
++        sys.exit(f"{path} is missing columns: {sorted(need - set(df.columns))}")
++    if "bus_code" not in df:
++        df["bus_code"] = "BUS"
++    df["fix_time"] = pd.to_datetime(df["fix_time"], utc=True, errors="coerce")
++    df["received_at"] = pd.to_datetime(df["received_at"], utc=True, errors="coerce")
++    df = df.dropna(subset=["lat", "lng", "received_at"]).copy()
++    df["latency_s"] = (df["received_at"] - df["fix_time"]).dt.total_seconds()     # recomputed, not trusted
++    return df.sort_values(["bus_code", "received_at"]).reset_index(drop=True)
++
++
++def split_trips(df, gap_min):
++    """A new trip starts when a bus' fix_time jumps by more than gap_min minutes."""
++    d = df.dropna(subset=["fix_time"]).sort_values(["bus_code", "fix_time"]).copy()
++    new = (d["bus_code"] != d["bus_code"].shift()) | (d["fix_time"].diff().dt.total_seconds() > gap_min * 60)
++    d["trip"] = new.cumsum()
++    return d
++
++
++def pct(a, q):
++    return float(np.percentile(a, q)) if len(a) else float("nan")
++
++
++def verdict(ok):
++    return "PASS" if ok else "FAIL"
++
++
++# ----------------------------------------------------------------------------- 1. latency
++def metric_latency(df, outdir):
++    lat = df["latency_s"].dropna()
++    lat = lat[lat >= -5]                                    # tiny negatives = clock rounding; drop absurd ones
++    if lat.empty:
++        return None, "no fix_time/received_at pairs"
++    med, p90 = lat.median(), pct(lat, 90)
++    fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
++    clip = lat.clip(upper=max(30, TARGET_LATENCY_S * 2))
++    ax[0].hist(clip, bins=40, color="#1d6fe8", edgecolor="white")
++    ax[0].axvline(TARGET_LATENCY_S, color="#c92a2a", ls="--", label=f"target {TARGET_LATENCY_S:g} s")
++    ax[0].axvline(med, color="k", label=f"median {med:.1f} s")
++    ax[0].set(xlabel="End-to-end latency (s, clipped at right edge)", ylabel="Packets", title="Latency distribution")
++    ax[0].legend()
++    s = np.sort(lat.values)
++    ax[1].plot(s, np.arange(1, len(s) + 1) / len(s) * 100, color="#1d6fe8")
++    ax[1].axvline(TARGET_LATENCY_S, color="#c92a2a", ls="--")
++    ax[1].axhline(90, color="grey", ls=":")
++    ax[1].set(xlabel="Latency (s)", ylabel="Cumulative % of packets", title="Latency CDF", xlim=(0, max(30, p90 * 1.2)))
++    fig.tight_layout()
++    fig.savefig(outdir / "latency_distribution.png", dpi=200)
++    plt.close(fig)
++    return {"n": len(lat), "median": med, "p90": p90, "max": lat.max(), "pass": med < TARGET_LATENCY_S}, None
++
++
++# ----------------------------------------------------------------------------- 2. packet delivery rate
++def metric_pdr(df, gap_min):
++    """
++    expected = 1 + sum over consecutive received fixes of max(1, round(gap / nominal interval)), where the
++    nominal interval is 5 s if the earlier fix was moving (> 3 km/h), else 45 s (the firmware's adaptive rate).
++    PDR = received / expected, per trip. Fixes delivered late by store-and-forward still count as delivered.
++    """
++    d = split_trips(df, gap_min)
++    if d.empty:
++        return None, "no fix_time values"
++    rows = []
++    for tid, g in d.groupby("trip"):
++        g = g.drop_duplicates("fix_time")
++        if len(g) < 2:
++            continue
++        gaps = g["fix_time"].diff().dt.total_seconds().values[1:]
++        moving = g["speed"].values[:-1] > MOVING_KMH          # firmware picks the next interval from the previous fix
++        interval = np.where(moving, MOVING_INTERVAL_S, PARKED_INTERVAL_S)
++        expected = 1 + int(np.maximum(1, np.rint(gaps / interval)).sum())
++        rows.append({"trip": tid, "bus": g["bus_code"].iloc[0], "start": g["fix_time"].iloc[0],
++                     "minutes": (g["fix_time"].iloc[-1] - g["fix_time"].iloc[0]).total_seconds() / 60,
++                     "received": len(g), "expected": expected, "pdr": min(100.0, 100.0 * len(g) / expected)})
++    if not rows:
++        return None, "trips too short"
++    t = pd.DataFrame(rows)
++    overall = min(100.0, 100.0 * t["received"].sum() / t["expected"].sum())
++    return {"trips": t, "overall": overall, "pass": overall >= TARGET_PDR}, None
++
++
++# ----------------------------------------------------------------------------- 3. ETA accuracy (manual log)
++def _ts(series):
++    return pd.to_datetime(series, utc=True, errors="coerce")
++
++
++def metric_eta(eta_log, outdir):
++    d = pd.read_csv(eta_log)
++    need = {"distance_m", "predicted_arrival", "actual_arrival"}
++    if not need <= set(d.columns):
++        return None, f"{eta_log} is missing columns: {sorted(need - set(d.columns))}"
++    d["err_s"] = (_ts(d["predicted_arrival"]) - _ts(d["actual_arrival"])).dt.total_seconds()
++    d = d.dropna(subset=["err_s", "distance_m"])
++    if d.empty:
++        return None, "no parseable rows in eta_log.csv (use ISO timestamps or HH:MM:SS)"
++    ae = d["err_s"].abs()
++    fig, ax = plt.subplots(figsize=(7, 4.2))
++    ax.scatter(d["distance_m"] / 1000, ae, s=28, alpha=0.75, color="#1d6fe8", label="observation")
++    if len(d) >= 3 and d["distance_m"].nunique() > 1:
++        k = np.polyfit(d["distance_m"] / 1000, ae, 1)
++        xs = np.linspace(d["distance_m"].min() / 1000, d["distance_m"].max() / 1000, 50)
++        ax.plot(xs, np.polyval(k, xs), color="k", lw=1.5, label="linear trend")
++    ax.axhline(TARGET_ETA_S, color="#c92a2a", ls="--", label=f"target {TARGET_ETA_S:g} s")
++    ax.set(xlabel="Distance to stop when predicted (km)", ylabel="|predicted - actual arrival| (s)",
++           title="ETA error vs distance to stop")
++    ax.legend()
++    fig.tight_layout()
++    fig.savefig(outdir / "eta_error_vs_distance.png", dpi=200)
++    plt.close(fig)
++    return {"n": len(d), "mae": ae.mean(), "median": ae.median(), "p90": pct(ae, 90),
++            "bias": d["err_s"].mean(), "pass": ae.mean() < TARGET_ETA_S}, None
++
++
++# ----------------------------------------------------------------------------- 4. coverage gaps
++def metric_gaps(df, trip_gap_min=10.0):
++    """
++    A coverage gap = two consecutive packets of a MOVING bus more than 15 s apart in received_at time.
++    (received_at, not fix_time: store-and-forward keeps fix_time continuous but delivery stops in a dead zone.)
++    """
++    out = []
++    for bus, g in df.groupby("bus_code"):
++        g = g.sort_values("received_at")
++        dt = g["received_at"].diff().dt.total_seconds().values
++        speed = g["speed"].values
++        lat, lng, rec = g["lat"].values, g["lng"].values, g["received_at"].values
++        for i in range(1, len(g)):
++            if GAP_S < dt[i] < trip_gap_min * 60 and speed[i - 1] > MOVING_KMH:   # longer silence = between trips
++                out.append({"bus": bus, "start": pd.Timestamp(rec[i - 1]), "gap_s": dt[i],
++                            "lat": lat[i - 1], "lng": lng[i - 1], "lat_end": lat[i], "lng_end": lng[i]})
++    return pd.DataFrame(out)
++
++
++def write_gap_map(gaps, route, stops, path):
++    data = {"route": route, "stops": [[s["lat"], s["lng"], s["name"]] for s in stops],
++            "gaps": [[g.lat, g.lng, g.lat_end, g.lng_end, round(g.gap_s, 1), g.bus, str(g.start)] for g in gaps.itertuples()]}
++    html = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>4G coverage gaps</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
++<style>html,body,#m{height:100%;margin:0}.box{position:absolute;z-index:999;top:10px;right:10px;background:#fff;padding:8px 12px;
++border-radius:8px;font:13px system-ui;box-shadow:0 2px 8px #0004}</style></head><body><div id="m"></div>
++<div class="box"><b>4G coverage gaps</b><br>Red = moving bus silent &gt; 15 s<br>Blue line = route, white = stops</div>
++<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>
++const D=__DATA__;const m=L.map('m');
++L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(m);
++const line=L.polyline(D.route,{color:'#1d6fe8',weight:5,opacity:.8}).addTo(m);m.fitBounds(line.getBounds());
++D.stops.forEach(s=>L.circleMarker([s[0],s[1]],{radius:6,color:'#1d6fe8',fillColor:'#fff',fillOpacity:1}).addTo(m).bindTooltip(s[2]));
++D.gaps.forEach(g=>{L.polyline([[g[0],g[1]],[g[2],g[3]]],{color:'#e5484d',weight:6,opacity:.8}).addTo(m);
++L.circleMarker([g[0],g[1]],{radius:7,color:'#c92a2a',fillColor:'#e5484d',fillOpacity:.9}).addTo(m)
++.bindPopup('<b>'+g[5]+'</b><br>silent '+g[4]+' s<br>from '+g[6]);});
++</script></body></html>""".replace("__DATA__", json.dumps(data))
++    Path(path).write_text(html, encoding="utf-8")
++
++
++# ----------------------------------------------------------------------------- 5. algorithm comparison
++def snap_all(route, lat, lng):
++    """Vectorised nearest-vertex snapping (equirectangular, fine at city scale)."""
++    r = np.asarray(route)
++    kx = math.cos(math.radians(r[:, 0].mean()))
++    dy = (lat[:, None] - r[None, :, 0])
++    dx = (lng[:, None] - r[None, :, 1]) * kx
++    return np.argmin(dx * dx + dy * dy, axis=1)
++
++
++def metric_algorithms(df, route, stops, gap_min, sample_every_s=30):
++    """
++    Replays every trip. At a sample point and each stop still ahead it compares two predictions with the
++    real remaining time (arrival times taken from the trip itself):
++      EMA   : eta.py exactly as the API runs it (EMA speed of the last 12 fixes, 3 m/s floor, 20 s dwell)
++      HIST  : historical segment average = mean stop-to-stop travel time of the OTHER trips, scaled by the
++              fraction of the current segment still to drive (leave-one-trip-out; with a single trip the
++              history is the same trip, i.e. optimistic, and this is flagged).
++    """
++    d = split_trips(df, gap_min).sort_values(["trip", "fix_time"])
++    cum = E.cumulative_distances(route)
++    sidx = [E.nearest_index(route, [s["lat"], s["lng"]]) for s in stops]
++    n_st = len(sidx)
++    trips = {}
++    for tid, g in d.groupby("trip"):
++        g = g.drop_duplicates("fix_time")
++        if len(g) < 10:
++            continue
++        idx = snap_all(route, g["lat"].values, g["lng"].values)
++        idx = np.maximum.accumulate(idx)                         # one-way route: progress cannot go backwards
++        t = (g["fix_time"] - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds().values   # resolution-proof
++        arr = [np.nan] * n_st
++        for s, v in enumerate(sidx):
++            hit = np.nonzero(idx >= v - 1)[0]                       # 1 vertex of snapping tolerance
++            if len(hit) and idx[0] <= v:
++                arr[s] = t[hit[0]]
++        trips[tid] = {"idx": idx, "t": t, "speed": g["speed"].values, "arr": arr, "lat": g["lat"].values, "lng": g["lng"].values}
++    if not trips:
++        return None, "no usable trips (need >= 10 fixes each)"
++
++    seg_t = {tid: [tr["arr"][s + 1] - tr["arr"][s] for s in range(n_st - 1)] for tid, tr in trips.items()}
++    in_sample = len(trips) == 1
++    rows = []
++    for tid, tr in trips.items():
++        others = [seg_t[o] for o in trips if o != tid] or [seg_t[tid]]
++        hist = [np.nanmean([o[s] for o in others]) if not np.all(np.isnan([o[s] for o in others])) else np.nan
++                for s in range(n_st - 1)]
++        ema, last_sample = E.SpeedEma(), -1e18
++        for k in range(len(tr["idx"])):
++            sp = ema.update(tr["speed"][k])
++            if tr["t"][k] - last_sample < sample_every_s:
++                continue
++            last_sample = tr["t"][k]
++            i = int(tr["idx"][k])
++            nxt = next((s for s, v in enumerate(sidx) if v > i), None)       # first stop still ahead
++            if nxt is None or nxt == 0:
++                continue
++            for target in range(nxt, n_st):
++                actual = tr["arr"][target] - tr["t"][k]
++                if not np.isfinite(actual) or actual <= 0:
++                    continue
++                res = E.eta_for_stop(route, [tr["lat"][k], tr["lng"][k]], sidx[target], sp, sidx, cum, bus_index=i)
++                if res is None:
++                    continue
++                seg0 = nxt - 1
++                seg_len = cum[sidx[nxt]] - cum[sidx[seg0]]
++                left = (cum[sidx[nxt]] - cum[i]) / seg_len if seg_len else 0
++                h = hist[seg0] * min(1.0, max(0.0, left)) + sum(hist[s] for s in range(nxt, target))
++                if not np.isfinite(h):
++                    continue
++                rows.append({"trip": tid, "dist_m": res.distance_m, "actual": actual, "ema": res.eta_seconds, "hist": h})
++    if not rows:
++        return None, "could not form comparisons (trips must cover several stops)"
++    r = pd.DataFrame(rows)
++    out = {"n": len(r), "in_sample": in_sample, "trips": len(trips)}
++    for name in ("ema", "hist"):
++        e = (r[name] - r["actual"]).abs()
++        out[name] = {"mae": e.mean(), "median": e.median(), "p90": pct(e, 90)}
++    out["winner"] = "EMA live speed" if out["ema"]["mae"] <= out["hist"]["mae"] else "Historical segment average"
++    return out, None
++
++
++# ----------------------------------------------------------------------------- demo data (SYNTHETIC)
++def make_demo(outdir, route, stops):
++    """Three simulated trips with a 4G dead zone, store-and-forward flushes, random loss and a parked stretch."""
++    rng = random.Random(7)
++    cum = E.cumulative_distances(route)
++    sidx = [E.nearest_index(route, [s["lat"], s["lng"]]) for s in stops]
++    base = pd.Timestamp("2026-11-21 04:00:00", tz="UTC")
++    rows, logs = [], []
++    for trip in range(3):
++        t0 = base + pd.Timedelta(hours=2 * trip)
++        d, t, ema = 0.0, 0.0, E.SpeedEma()
++        pos = []
++        while d < cum[-1]:
++            k = min(int(np.searchsorted(cum, d)), len(route) - 1)
++            at_stop = any(abs(k - v) <= 1 for v in sidx[1:-1])
++            kmh = 0.0 if at_stop and rng.random() < 0.5 else max(5, rng.gauss(24 + 3 * math.sin(t / 300), 4))
++            pos.append((t, k, kmh))
++            step = 5.0 if kmh > 3 else 45.0
++            d += kmh / 3.6 * step
++            t += step
++        arrival = {}
++        for s, v in enumerate(sidx):
++            arrival[s] = next((p[0] for p in pos if p[1] >= v), pos[-1][0])
++        dead = (cum[-1] * 0.45, cum[-1] * 0.52)                 # dead zone along the route
++        backlog = []
++        for (tt, k, kmh) in pos:
++            fix = t0 + pd.Timedelta(seconds=tt)
++            if rng.random() < 0.02:
++                continue                                       # lost packet
++            if dead[0] <= cum[k] <= dead[1]:
++                backlog.append((fix, k, kmh))
++                continue
++            for (bf, bk, bs) in backlog:                       # flush buffered points when coverage returns
++                rows.append((bf, fix + pd.Timedelta(seconds=rng.uniform(1, 6)), bk, bs))
++            backlog = []
++            lat = max(0.5, rng.lognormvariate(math.log(3.2), 0.45))
++            rows.append((fix, fix + pd.Timedelta(seconds=lat), k, kmh))
++        for ((tt, k, kmh)) in pos[::40]:                       # manual ETA observations
++            sp = max(kmh, 12) / 3.6
++            for s in range(len(sidx)):
++                if sidx[s] > k + 20 and rng.random() < 0.3:
++                    res = E.eta_for_stop(route, route[k], sidx[s], sp, sidx, cum, bus_index=k)
++                    pred = t0 + pd.Timedelta(seconds=tt + res.eta_seconds)
++                    actual = t0 + pd.Timedelta(seconds=arrival[s] + rng.gauss(0, 15))
++                    logs.append({"bus_code": "BUS-01", "stop_name": stops[s]["name"], "distance_m": round(res.distance_m),
++                                 "predicted_arrival": pred.isoformat(), "actual_arrival": actual.isoformat()})
++    pdf = pd.DataFrame([{"bus_code": "BUS-01", "lat": route[k][0], "lng": route[k][1], "speed": round(v, 1), "heading": 180,
++                         "fix_time": f.strftime("%Y-%m-%dT%H:%M:%S.000Z"), "received_at": r.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
++                         "latency_s": round((r - f).total_seconds(), 3)} for f, r, k, v in rows])
++    outdir.mkdir(parents=True, exist_ok=True)
++    pdf.sort_values("received_at").to_csv(outdir / "demo_positions.csv", index=False)
++    pd.DataFrame(logs).to_csv(outdir / "demo_eta_log.csv", index=False)
++    return outdir / "demo_positions.csv", outdir / "demo_eta_log.csv"
++
++
++# ----------------------------------------------------------------------------- main
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("positions", nargs="?")
++    ap.add_argument("eta_log", nargs="?")
++    ap.add_argument("--demo", action="store_true", help="generate and analyse SYNTHETIC data (format demo only)")
++    ap.add_argument("--route", default=None, help="route.json (default: data/route.fixed.json if present, else data/route.json)")
++    ap.add_argument("--stops", default=str(ROOT / "data" / "stops.json"))
++    ap.add_argument("--out", default=str(ROOT / "docs" / "charts"))
++    ap.add_argument("--trip-gap-min", type=float, default=10.0, help="silence (fix_time) that starts a new trip")
++    a = ap.parse_args()
++    if not a.positions and not a.demo:
++        ap.error("give positions.csv (and eta_log.csv) or --demo")
++
++    route_path = a.route or str(ROOT / "data" / ("route.fixed.json" if (ROOT / "data" / "route.fixed.json").exists() else "route.json"))
++    route = json.loads(Path(route_path).read_text(encoding="utf-8"))
++    stops = sorted(json.loads(Path(a.stops).read_text(encoding="utf-8")), key=lambda s: s["order"])
++    outdir = Path(a.out) / ("demo" if a.demo else "")
++    outdir.mkdir(parents=True, exist_ok=True)
++    pos_path, log_path = a.positions, a.eta_log
++    if a.demo:
++        pos_path, log_path = make_demo(outdir, route, stops)
++        print("*** SYNTHETIC DEMO DATA - these numbers are NOT results ***\n")
++    print(f"Route: {route_path} ({len(route)} vertices)\n")
++
++    df = load_positions(pos_path)
++    print(f"{len(df)} positions, buses: {', '.join(sorted(df['bus_code'].unique()))}, "
++          f"{df['received_at'].min():%Y-%m-%d %H:%M} to {df['received_at'].max():%Y-%m-%d %H:%M} UTC\n")
++
++    print("=" * 78 + "\nTHESIS RESULTS\n" + "=" * 78)
++    print(f"{'Metric':<34}{'Result':<30}{'Target':<12}{'Status'}")
++    print("-" * 78)
++
++    lat, err = metric_latency(df, outdir)
++    if lat:
++        print(f"{'1. End-to-end latency (median)':<34}{lat['median']:<30.2f}{'< 10 s':<12}{verdict(lat['pass'])}")
++        print(f"{'   90th percentile / max':<34}{f'{lat['p90']:.2f} s / {lat['max']:.1f} s':<30}")
++    else:
++        print(f"{'1. End-to-end latency':<34}skipped: {err}")
++
++    pdr, err = metric_pdr(df, a.trip_gap_min)
++    if pdr:
++        print(f"{'2. Packet delivery rate':<34}{f'{pdr['overall']:.1f} %':<30}{'>= 95 %':<12}{verdict(pdr['pass'])}")
++    else:
++        print(f"{'2. Packet delivery rate':<34}skipped: {err}")
++
++    eta_res = None
++    if log_path:
++        eta_res, err = metric_eta(log_path, outdir)
++    else:
++        err = "no eta_log.csv given"
++    if eta_res:
++        print(f"{'3. ETA error: MAE':<34}{f'{eta_res['mae']:.1f} s (n={eta_res['n']})':<30}{'< 120 s':<12}{verdict(eta_res['pass'])}")
++        print(f"{'   median AE / 90th pct':<34}{f'{eta_res['median']:.1f} s / {eta_res['p90']:.1f} s':<30}")
++        print(f"{'   mean signed error (bias)':<34}{f'{eta_res['bias']:+.1f} s (+ = predicted late)':<30}")
++    else:
++        print(f"{'3. ETA accuracy':<34}skipped: {err}")
++
++    gaps = metric_gaps(df, a.trip_gap_min)
++    write_gap_map(gaps, route, stops, outdir / "coverage_gaps_map.html")
++    print(f"{'4. 4G coverage gaps (> 15 s)':<34}{f'{len(gaps)} gap(s)':<30}{'info'}")
++
++    alg, err = metric_algorithms(df, route, stops, a.trip_gap_min)
++    if alg:
++        print(f"{'5. Algorithm MAE: EMA live':<34}{f'{alg['ema']['mae']:.1f} s':<30}{'':<12}median {alg['ema']['median']:.1f} / p90 {alg['ema']['p90']:.1f}")
++        print(f"{'   Historical segment average':<34}{f'{alg['hist']['mae']:.1f} s':<30}{'':<12}median {alg['hist']['median']:.1f} / p90 {alg['hist']['p90']:.1f}")
++        print(f"{'   Better on this data':<34}{alg['winner']} ({alg['n']} comparisons, {alg['trips']} trip(s))")
++        if alg["in_sample"]:
++            print("   NOTE: only one trip, so the historical average was built from that same trip (optimistic). Record more trips.")
++    else:
++        print(f"{'5. Algorithm comparison':<34}skipped: {err}")
++    print("-" * 78)
++
++    if pdr:
++        print("\nPer-trip packet delivery:")
++        t = pdr["trips"].copy()
++        t["start"] = t["start"].dt.strftime("%Y-%m-%d %H:%M")
++        print(t[["bus", "start", "minutes", "received", "expected", "pdr"]].round(1).to_string(index=False))
++    if len(gaps):
++        print("\nLargest coverage gaps (location where the bus went silent):")
++        g = gaps.sort_values("gap_s", ascending=False).head(10)
++        print(g.assign(start=g["start"].dt.strftime("%H:%M:%S"))[["bus", "start", "gap_s", "lat", "lng"]].round({"gap_s": 1, "lat": 5, "lng": 5}).to_string(index=False))
++    print(f"\nFiles written to {outdir}:")
++    for f in ("latency_distribution.png", "eta_error_vs_distance.png", "coverage_gaps_map.html"):
++        print(f"  {f}{'' if (outdir / f).exists() else '  (not produced: missing input)'}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/fake_bus.py b/tools/fake_bus.py
+index 81faed5..64200b0 100644
+--- a/tools/fake_bus.py
++++ b/tools/fake_bus.py
+@@ -2,17 +2,20 @@
+ """
+ fake_bus.py - posts a simulated bus position to /api/ingest/ every few seconds.
+ 
+-Walks data/route.json forward to Abdullahpur, then back, forever. Speed and heading are
+-derived from the distance/bearing to the next point (30 m / 3 s = 36 km/h).
++Drives data/route.json forward to Abdullahpur, then back, forever, at a steady --speed-kmh (default 28)
++with a little jitter, interpolating between route vertices (they are up to 257 m apart). Heading is the
++bearing of the current route segment. Use data/route.fixed.json (see tools/fix_route.py) for a sane ETA demo.
+ 
+     pip install requests
+     python tools/fake_bus.py --key YOUR_KEY
+     python tools/fake_bus.py --url https://your-app.onrender.com --key YOUR_KEY
+ """
+ import argparse
++import bisect
+ import json
+ import math
+ import os
++import random
+ import sys
+ import time
+ from datetime import datetime, timezone
+@@ -48,6 +51,7 @@ def parse_args():
+     p.add_argument("--key", default=os.environ.get("BUS_API_KEY"), help="Bus API key (or set BUS_API_KEY).")
+     p.add_argument("--bus-id", default="BUS-01")
+     p.add_argument("--interval", type=float, default=3.0, help="Seconds between posts.")
++    p.add_argument("--speed-kmh", type=float, default=28.0, help="Average driving speed.")
+     p.add_argument("--route", type=Path, default=ROUTE_FILE)
+     return p.parse_args()
+ 
+@@ -61,22 +65,31 @@ def main():
+     if len(points) < 2:
+         sys.exit("route.json needs at least 2 points.")
+     sequence = points + points[-2:0:-1]          # out and back, no duplicated end points
++    cum = [0.0]
++    for p, q in zip(sequence, sequence[1:]):
++        cum.append(cum[-1] + haversine_m(p, q))
+     endpoint = args.url.rstrip("/") + "/api/ingest/"
+ 
+     session = requests.Session()
+     session.headers.update({"X-API-Key": args.key})
+-    print(f"Posting {args.bus_id} to {endpoint} every {args.interval:g}s ({len(sequence)} points per lap). Ctrl+C to stop.")
++    print(f"Posting {args.bus_id} to {endpoint} every {args.interval:g}s at ~{args.speed_kmh:g} km/h "
++          f"({cum[-1] / 1000:.1f} km per lap). Ctrl+C to stop.")
+ 
+-    i = 0
++    dist = 0.0
+     try:
+         while True:
+-            cur, nxt = sequence[i], sequence[(i + 1) % len(sequence)]
+-            speed = min(haversine_m(cur, nxt) / args.interval * 3.6, 120.0)   # server rejects > 120
++            dist %= cum[-1]
++            k = max(1, bisect.bisect_left(cum, dist))
++            a, b = sequence[k - 1], sequence[k]
++            seg = cum[k] - cum[k - 1]
++            f = (dist - cum[k - 1]) / seg if seg else 0.0
++            lat, lng = a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f
++            kmh = max(0.0, min(args.speed_kmh * random.uniform(0.85, 1.15), 120.0))
+             body = {
+                 "bus_id": args.bus_id,
+-                "lat": cur[0], "lng": cur[1],
+-                "speed": round(speed, 1),
+-                "heading": round(bearing_deg(cur, nxt), 1),
++                "lat": round(lat, 6), "lng": round(lng, 6),
++                "speed": round(kmh, 1),
++                "heading": round(bearing_deg(a, b), 1),
+                 "fix_time": utc_now_iso(),
+             }
+             stamp = time.strftime("%H:%M:%S")
+@@ -86,12 +99,12 @@ def main():
+                 print(f"[{stamp}] network error: {exc}")
+             else:
+                 if r.status_code == 201:
+-                    print(f"[{stamp}] 201 point {i + 1}/{len(sequence)}  {cur[0]:.5f},{cur[1]:.5f}  {body['speed']} km/h")
++                    print(f"[{stamp}] 201 {dist / 1000:6.2f} km  {lat:.5f},{lng:.5f}  {body['speed']} km/h")
+                 elif r.status_code == 401:
+                     sys.exit("401 Unauthorized: wrong API key or bus id.")
+                 else:
+                     print(f"[{stamp}] {r.status_code} {r.text[:200]}")
+-            i = (i + 1) % len(sequence)
++            dist += kmh / 3.6 * args.interval
+             time.sleep(args.interval)
+     except KeyboardInterrupt:
+         print("\nStopped.")
+diff --git a/tools/fix_route.py b/tools/fix_route.py
+new file mode 100644
+index 0000000..4f78f17
+--- /dev/null
++++ b/tools/fix_route.py
+@@ -0,0 +1,94 @@
++#!/usr/bin/env python3
++"""
++fix_route.py - check data/route.json for back-tracking and write a cleaned candidate.
++
++Why: the ETA engine measures distance ALONG the route polyline. If the polyline runs down the road,
++turns back, and runs down it again (as the committed data/route.json does: ~38 km of path for a ~13 km
++corridor), the same place appears at two vertex indices and every ETA is wrong.
++
++Method: project every vertex onto the polyline through the ordered stops (S1 -> S8) to get its progress
++along the corridor, keep a vertex only if it does not go backwards (and stays within --max-lateral-m of the
++corridor), then verify that the stops are visited in order.
++
++  python tools/fix_route.py                    # report + write data/route.fixed.json
++  python tools/fix_route.py --apply            # also back up and replace data/route.json
++After --apply:  python backend/manage.py seed_data   (updates Route.path in the database; build.sh does this on deploy)
++"""
++import argparse
++import json
++import math
++import shutil
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT / "backend"))
++from buses import eta as E   # noqa: E402
++
++
++def project(sp, scum, p):
++    """(lateral distance m, progress m along the stop polyline) of point p."""
++    best = (1e18, 0.0)
++    for a in range(len(sp) - 1):
++        A, B = sp[a], sp[a + 1]
++        kx = math.cos(math.radians(A[0]))
++        ax, ay, bx, by, px, py = A[1] * kx, A[0], B[1] * kx, B[0], p[1] * kx, p[0]
++        dx, dy = bx - ax, by - ay
++        L = dx * dx + dy * dy
++        t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / L)) if L else 0.0
++        d = math.hypot(px - (ax + t * dx), py - (ay + t * dy)) * 111_320
++        if d < best[0]:
++            best = (d, scum[a] + t * (scum[a + 1] - scum[a]))
++    return best
++
++
++def report(name, route, stops):
++    cum = E.cumulative_distances(route)
++    idx = [E.nearest_index(route, [s["lat"], s["lng"]]) for s in stops]
++    ordered = all(a < b for a, b in zip(idx, idx[1:]))
++    gaps = [E.haversine(a, b) for a, b in zip(route, route[1:])]
++    print(f"{name}: {len(route)} vertices, {cum[-1] / 1000:.1f} km, longest segment {max(gaps):.0f} m, "
++          f"stop vertices {idx} -> {'in order' if ordered else 'NOT IN ORDER'}")
++    return ordered, cum[-1]
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--route", default=str(ROOT / "data" / "route.json"))
++    ap.add_argument("--stops", default=str(ROOT / "data" / "stops.json"))
++    ap.add_argument("--out", default=str(ROOT / "data" / "route.fixed.json"))
++    ap.add_argument("--max-lateral-m", type=float, default=300.0)
++    ap.add_argument("--apply", action="store_true", help="back up route.json to route.json.bak and replace it")
++    a = ap.parse_args()
++
++    route = json.loads(Path(a.route).read_text(encoding="utf-8"))
++    stops = sorted(json.loads(Path(a.stops).read_text(encoding="utf-8")), key=lambda s: s["order"])
++    sp = [[s["lat"], s["lng"]] for s in stops]
++    scum = E.cumulative_distances(sp)
++    print(f"Stop-to-stop straight line: {scum[-1] / 1000:.1f} km")
++    ok0, len0 = report("original", route, stops)
++
++    kept, last = [], -1.0
++    for p in route:
++        lateral, prog = project(sp, scum, p)
++        if lateral <= a.max_lateral_m and prog >= last and (not kept or p != kept[-1]):
++            kept.append(p)
++            last = prog
++    ok1, len1 = report("cleaned ", kept, stops)
++
++    if len0 > 1.5 * scum[-1]:
++        print(f"\nPROBLEM: original path is {len0 / scum[-1]:.1f}x the stop-to-stop distance, so it backtracks.")
++    if not ok1:
++        sys.exit("Cleaned route still does not visit the stops in order: inspect it on a map before using it.")
++    Path(a.out).write_text(json.dumps(kept), encoding="utf-8")
++    print(f"\nWrote {a.out}")
++    if a.apply:
++        shutil.copy(a.route, a.route + ".bak")
++        Path(a.route).write_text(json.dumps(kept), encoding="utf-8")
++        print(f"Replaced {a.route} (backup: {a.route}.bak). Now run: python backend/manage.py seed_data")
++    else:
++        print("Review it (tools/gpx_converter.html or any GeoJSON viewer), then re-run with --apply.")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/replay_trip.py b/tools/replay_trip.py
+new file mode 100644
+index 0000000..726ee5a
+--- /dev/null
++++ b/tools/replay_trip.py
+@@ -0,0 +1,184 @@
++#!/usr/bin/env python3
++"""
++replay_trip.py - replay a recorded trip through the ETA engine and verify the predictions behave.
++
++Every logged point is fed, in order, into backend/buses/eta.py (the SAME code the API runs):
++EMA speed (alpha 0.3, 3 m/s floor) -> snap to route -> eta_for_stop(). Checks, per step:
++  1. ETA is never negative
++  2. ETA never jumps UP by more than max(--tolerance-s, --tolerance-pct of the previous ETA)
++  3. remaining route distance never grows by more than --tolerance-m (about one route vertex gap)
++  4. the ETA trends downward overall and reaches ~0 when the bus reaches the stop
++If the log has timestamps it also reports the error against the real arrival time.
++
++Input: CSV from /api/export/positions.csv (bus_code,lat,lng,speed,heading,fix_time,received_at,latency_s)
++       or a JSON list of {"lat":..,"lng":..,"speed":..,"fix_time":..}.
++
++  python tools/replay_trip.py --demo
++  python tools/replay_trip.py positions.csv --bus BUS-01 --stop 5
++  python tools/replay_trip.py trip.json --stop "Tongi Bridge" --tolerance-s 5
++Exit code 0 = all checks passed, 1 = violations (so it can be used as a test).
++"""
++import argparse
++import csv
++import json
++import math
++import statistics
++import sys
++from bisect import bisect_left
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT / "backend"))
++from buses import eta as E   # noqa: E402  (pure Python module, no Django needed)
++
++
++def parse_ts(v):
++    if v in (None, ""):
++        return None
++    try:
++        if isinstance(v, (int, float)):
++            return datetime.fromtimestamp(v, tz=timezone.utc)
++        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
++        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
++    except ValueError:
++        return None
++
++
++def load_trip(path, bus=None):
++    p = Path(path)
++    if p.suffix.lower() == ".json":
++        data = json.loads(p.read_text(encoding="utf-8"))
++        rows = data["positions"] if isinstance(data, dict) else data
++    else:
++        with p.open(newline="", encoding="utf-8") as f:
++            rows = list(csv.DictReader(f))
++    out = []
++    for r in rows:
++        if bus and r.get("bus_code") not in (None, "", bus):
++            continue
++        try:
++            t = parse_ts(r.get("fix_time")) or parse_ts(r.get("received_at")) or parse_ts(r.get("timestamp"))
++            out.append({"lat": float(r["lat"]), "lng": float(r["lng"]), "speed": float(r.get("speed") or 0), "t": t})
++        except (KeyError, ValueError, TypeError):
++            continue
++    if all(r["t"] for r in out):
++        out.sort(key=lambda r: r["t"])        # buffered points can arrive late; replay in fix order
++    return out
++
++
++def demo_trip(route, interval_s=5):
++    """Synthetic bus driving the whole route at roughly 21-29 km/h, one point per interval."""
++    cum = E.cumulative_distances(route)
++    base = datetime(2026, 1, 1, 8, 0, tzinfo=timezone.utc)
++    rows, d, n = [], 0.0, 0
++    while d <= cum[-1]:
++        kmh = 25 + 4 * math.sin(n / 40)
++        k = min(bisect_left(cum, d), len(route) - 1)
++        rows.append({"lat": route[k][0], "lng": route[k][1], "speed": round(kmh, 1),
++                     "t": base + timedelta(seconds=n * interval_s)})
++        d += kmh / 3.6 * interval_s
++        n += 1
++    return rows
++
++
++def pick_stop(stops, key):
++    if key is None:
++        return stops[-1]
++    for s in stops:
++        if key in (str(s.get("id")), str(s["order"]), s["name"]):
++            return s
++    sys.exit(f"Stop '{key}' not found. Use an id (S5), an order number (5) or the exact name.")
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("trip", nargs="?", help="CSV or JSON trip log")
++    ap.add_argument("--demo", action="store_true", help="use a synthetic trip along the real route")
++    ap.add_argument("--bus", help="only rows of this bus_code")
++    ap.add_argument("--route", default=str(ROOT / "data" / "route.json"))
++    ap.add_argument("--stops", default=str(ROOT / "data" / "stops.json"))
++    ap.add_argument("--stop", help="target stop: id (S5), order (5) or name; default = last stop")
++    ap.add_argument("--tolerance-s", type=float, default=15.0, help="always-allowed ETA rise per step (s)")
++    ap.add_argument("--tolerance-pct", type=float, default=0.05, help="also allow this fraction of the previous ETA")
++    ap.add_argument("--tolerance-m", type=float, default=300.0, help="allowed distance increase (route vertex gaps reach 257 m)")
++    ap.add_argument("--every", type=int, default=20, help="print every Nth row (flagged rows always print)")
++    a = ap.parse_args()
++    if not a.trip and not a.demo:
++        ap.error("give a trip file or --demo")
++
++    route = json.loads(Path(a.route).read_text(encoding="utf-8"))
++    stops = sorted(json.loads(Path(a.stops).read_text(encoding="utf-8")), key=lambda s: s["order"])
++    rows = demo_trip(route) if a.demo else load_trip(a.trip, a.bus)
++    if not rows:
++        sys.exit("No usable rows in the trip log.")
++
++    cum = E.cumulative_distances(route)
++    stop_idx = [E.nearest_index(route, [s["lat"], s["lng"]]) for s in stops]
++    target = pick_stop(stops, a.stop)
++    j = E.nearest_index(route, [target["lat"], target["lng"]])
++    print(f"Target: {target['name']} (order {target['order']}, vertex {j}) | {len(rows)} points | "
++          f"tolerance {a.tolerance_s:g} s or {a.tolerance_pct:.0%} / {a.tolerance_m:g} m\n")
++    print(f"{'row':>5} {'vtx':>4} {'dist m':>8} {'v m/s':>6} {'ETA s':>7}  note")
++
++    ema, prev, series, violations, arrival_row = E.SpeedEma(), None, [], [], None
++    for n, row in enumerate(rows):
++        speed = ema.update(row["speed"])
++        i = E.nearest_index(route, [row["lat"], row["lng"]])
++        res = E.eta_for_stop(route, [row["lat"], row["lng"]], j, speed, stop_idx, cum, bus_index=i)
++        if res is None:
++            if series:
++                print(f"{n:>5} {i:>4}   -- bus passed the stop --")
++                arrival_row = arrival_row if arrival_row is not None else n
++            break
++        notes = []
++        if res.eta_seconds < 0:
++            notes.append("NEGATIVE ETA")
++        if prev:
++            allowed = max(a.tolerance_s, a.tolerance_pct * prev.eta_seconds)
++            if res.eta_seconds - prev.eta_seconds > allowed:
++                notes.append(f"ETA jumped +{res.eta_seconds - prev.eta_seconds:.0f}s (allowed {allowed:.0f})")
++            if res.distance_m - prev.distance_m > a.tolerance_m:
++                notes.append(f"distance grew +{res.distance_m - prev.distance_m:.0f} m")
++        if notes:
++            violations.append((n, "; ".join(notes)))
++        series.append((n, row["t"], res))
++        if res.bus_index == res.stop_index and arrival_row is None:
++            arrival_row = n
++        if notes or n % max(1, a.every) == 0 or arrival_row == n:
++            print(f"{n:>5} {i:>4} {res.distance_m:>8.0f} {res.speed_ms:>6.1f} {res.eta_seconds:>7.0f}  {'; '.join(notes)}")
++        prev = res
++        if arrival_row is not None:
++            break
++
++    print("\n--- verification ---")
++    failed = bool(violations)
++    if violations:
++        print(f"FAIL  {len(violations)} violation(s); first at row {violations[0][0]}: {violations[0][1]}")
++    else:
++        print("OK    ETA never negative, no erratic jumps, distance never grew beyond tolerance")
++    if len(series) >= 2:
++        first, last = series[0][2].eta_seconds, series[-1][2].eta_seconds
++        falling = sum(1 for (_, _, x), (_, _, y) in zip(series, series[1:]) if y.eta_seconds <= x.eta_seconds)
++        frac = falling / (len(series) - 1)
++        ok = last < first and frac >= 0.6
++        failed |= not ok
++        print(f"{'OK  ' if ok else 'FAIL'}  ETA fell from {first:.0f} s to {last:.0f} s; {frac:.0%} of steps decreased")
++    if arrival_row is None:
++        print(f"INFO  trip ends {series[-1][2].distance_m:.0f} m before the stop (not a failure)")
++    else:
++        final = [r for r in series if r[0] == arrival_row]
++        close = not final or final[0][2].distance_m <= 300
++        failed |= not close
++        print(f"{'OK  ' if close else 'FAIL'}  bus reached the stop at row {arrival_row}")
++
++    if arrival_row is not None and all(s[1] for s in series):
++        t_arr = rows[arrival_row]["t"]
++        ab = sorted(abs(r.eta_seconds - (t_arr - t).total_seconds()) for _, t, r in series)
++        print(f"ETA error vs actual arrival: mean {statistics.mean(ab):.0f} s, median {statistics.median(ab):.0f} s, "
++              f"p90 {ab[int(0.9 * (len(ab) - 1))]:.0f} s (thesis target < 120 s)")
++    sys.exit(1 if failed else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/web/app.js b/web/app.js
+index 29829ba..2fa2fcc 100644
+--- a/web/app.js
++++ b/web/app.js
+@@ -1,10 +1,12 @@
+-﻿/**
++/**
+  * app.js - City Bus Tracker (Leaflet.js front end, live API version)
+  *
+  * Data flow:
+- *   ApiClient.loadRoute()  -> GET /api/routes/1/   (path + ordered stops)
+- *   MapView                -> map, polyline, fit bounds, stop markers
+- *   BusLayer               -> one marker per bus, updated from GET /api/buses/ every 4 s
++ *   ApiClient.loadRoute()      -> GET /api/routes/1/        (path + ordered stops, retried until the server is up)
++ *   MapView                    -> map, polyline, fit bounds, tappable stop markers
++ *   BusLayer                   -> one marker per bus, rotated by heading, from GET /api/buses/ every 4 s
++ *   StopCard                   -> GET /api/stops/<id>/etas/ every 5 s while the bottom card is open
++ *   NetBanner                  -> "server is waking up" / "connection lost" messages
+  *
+  * Classic script (not an ES module) so the file:// error banner can still run.
+  */
+@@ -18,13 +20,17 @@
+     apiBase: window.API_BASE ?? (isDevServer ? 'http://127.0.0.1:8000' : ''),
+     routeId: 1,
+     pollMs: 4000,          // delay between /api/buses/ polls
++    etaPollMs: 5000,       // refresh interval of the open stop card
+     staleAfterS: 60,       // grey the marker after this many seconds without a report
+-    timeoutMs: 8000,       // per-request timeout
++    timeoutMs: 10000,      // per-request timeout
++    movingKmh: 3,          // below this the GPS heading is unreliable, so keep the last one
+     routeStyle: { color: '#1d6fe8', weight: 6, opacity: 0.85 },
+     tileUrl: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+     attribution: '&copy; OpenStreetMap contributors'
+   };
+ 
++  const $ = id => document.getElementById(id);
++  const sleep = ms => new Promise(r => setTimeout(r, ms));
+   const esc = s => String(s).replace(/[&<>"']/g, c =>
+     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+ 
+@@ -34,12 +40,15 @@
+     const m = Math.floor(s / 60);
+     return m < 120 ? `${m} min ago` : `${Math.floor(m / 60)} h ago`;
+   };
++  const formatDistance = m => (m < 1000 ? `${Math.round(m / 10) * 10} m` : `${(m / 1000).toFixed(2)} km`);
++  const formatClock = d => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+ 
+-  /** Small JSON client with timeout and status-carrying errors. */
++  /** Small JSON client with timeout; errors carry `.status` (HTTP) or `.kind` ('timeout' | 'network'). */
+   class ApiClient {
+-    static async getJson(path) {
++    static async getJson(path, signal) {
+       const ctrl = new AbortController();
+       const timer = setTimeout(() => ctrl.abort(), CONFIG.timeoutMs);
++      if (signal) signal.addEventListener('abort', () => ctrl.abort(), { once: true });
+       try {
+         const res = await fetch(CONFIG.apiBase + path, {
+           signal: ctrl.signal, cache: 'no-store', headers: { Accept: 'application/json' }
+@@ -51,8 +60,11 @@
+         }
+         return await res.json();
+       } catch (err) {
+-        if (err.name === 'AbortError') throw new Error(`Request timed out (${path})`);
+-        throw err;
++        if (err.status) throw err;
++        if (signal?.aborted) { const e = new Error('cancelled'); e.kind = 'cancelled'; throw e; }
++        const e = new Error(err.name === 'AbortError' ? `Request timed out (${path})` : `Network error (${path})`);
++        e.kind = err.name === 'AbortError' ? 'timeout' : 'network';
++        throw e;
+       } finally {
+         clearTimeout(timer);
+       }
+@@ -63,35 +75,67 @@
+       return route;
+     }
+     static loadBuses() { return ApiClient.getJson('/api/buses/'); }
++    static loadStopEtas(stopId, signal) { return ApiClient.getJson(`/api/stops/${stopId}/etas/`, signal); }
+   }
+ 
++  /** Render's free tier answers 502/503/504 (or just hangs) while the service is starting up. */
++  const looksLikeWakingUp = err => [502, 503, 504].includes(err.status) || err.kind === 'timeout' || err.kind === 'network';
++
++  /** Yellow/red status strip under the title. */
++  const NetBanner = {
++    el: null,
++    show(text, kind = 'warn') {
++      this.el ??= $('net-banner');
++      this.el.textContent = text;
++      this.el.className = 'net-banner' + (kind === 'error' ? ' error' : '');
++      this.el.hidden = false;
++    },
++    hide() { this.el ??= $('net-banner'); this.el.hidden = true; }
++  };
++
+   /** Owns the Leaflet map and static layers. */
+   class MapView {
+     constructor(elId) {
+       this.map = L.map(elId, { zoomControl: false });
+       L.control.zoom({ position: 'bottomright' }).addTo(this.map);
+       L.tileLayer(CONFIG.tileUrl, { maxZoom: 19, attribution: CONFIG.attribution }).addTo(this.map);
++      this.stopMarkers = new Map();
+     }
+     drawRoute(path) {
+       const line = L.polyline(path, CONFIG.routeStyle).addTo(this.map);
+       this.map.fitBounds(line.getBounds(), { paddingTopLeft: [20, 110], paddingBottomRight: [20, 30] });
+     }
+-    drawStops(stops) {
++    /** Every stop is tappable: onSelect(stop) opens the arrivals card. */
++    drawStops(stops, onSelect) {
+       stops.forEach(s => {
+         const icon = L.divIcon({
+-          className: '', iconSize: [26, 26], iconAnchor: [13, 13],
++          className: '', iconSize: [34, 34], iconAnchor: [17, 17],     // 34 px = comfortable touch target
+           html: `<div class="stop-marker">${s.order}</div>`
+         });
+-        L.marker([s.lat, s.lng], { icon, title: s.name })
+-          .addTo(this.map)
+-          .bindPopup(`<strong>${esc(s.name)}</strong><br>Stop ${s.order}${s.code ? ' &middot; ID ' + esc(s.code) : ''}`);
++        const marker = L.marker([s.lat, s.lng], {
++          icon, title: `${s.name} - tap for arrivals`, keyboard: true, riseOnHover: true
++        }).addTo(this.map);
++        marker.on('click', e => { L.DomEvent.stopPropagation(e); onSelect(s); });
++        this.stopMarkers.set(s.id, marker);
+       });
+     }
++    selectStop(id) {
++      for (const [sid, m] of this.stopMarkers) {
++        m.getElement()?.querySelector('.stop-marker')?.classList.toggle('selected', sid === id);
++      }
++    }
+   }
+ 
++  const BUS_SVG =
++    '<svg viewBox="0 0 40 40" aria-hidden="true">' +
++    '<path class="bus-body" d="M20 3 L31 14 V33 a3.5 3.5 0 0 1-3.5 3.5 H12.5 A3.5 3.5 0 0 1 9 33 V14 Z"/>' +
++    '<rect class="bus-glass" x="13" y="14" width="14" height="6" rx="1.5"/>' +
++    '<rect class="bus-glass" x="13" y="24" width="14" height="7" rx="1.5" opacity=".55"/></svg>';
++
+   /**
+    * Live bus markers. Age is computed from the server's `seconds_ago` plus local elapsed time,
+    * so it ticks every second between polls and is immune to phone/server clock differences.
++   * The icon is an arrow-shaped bus rotated by the GPS heading (0 = north, clockwise).
+    */
+   class BusLayer {
+     constructor(map) { this.map = map; this.items = new Map(); }
+@@ -106,18 +150,21 @@
+         if (!it) {
+           const marker = L.marker(latlng, {
+             zIndexOffset: 1000, title: b.code,
+-            icon: L.divIcon({ className: '', iconSize: [34, 34], iconAnchor: [17, 17],
+-                              html: '<div class="bus-marker">B</div>' })
++            icon: L.divIcon({ className: '', iconSize: [38, 38], iconAnchor: [19, 19],
++                              html: `<div class="bus-marker"><div class="bus-rot">${BUS_SVG}</div></div>` })
+           }).addTo(this.map).bindPopup('');
+-          it = { marker };
++          it = { marker, angle: Number(b.heading) || 0 };
+           this.items.set(b.code, it);
++          this.applyHeading(it);
+         } else {
+           it.marker.setLatLng(latlng);
++          if (Number(b.speed) >= CONFIG.movingKmh) this.turnTo(it, Number(b.heading) || 0);
+         }
+         it.code = b.code;
+         it.secondsAgo = b.seconds_ago;
+         it.receivedAt = now;
+-        it.marker.setPopupContent(`<strong>${esc(b.code)}</strong><br>${Math.round(b.speed)} km/h`);
++        it.marker.setPopupContent(
++          `<strong>${esc(b.code)}</strong><br>${Math.round(b.speed)} km/h &middot; heading ${Math.round(b.heading)}&deg;`);
+       }
+       for (const [code, it] of this.items) {
+         if (!seen.has(code)) { it.marker.remove(); this.items.delete(code); }
+@@ -125,6 +172,17 @@
+       this.refreshStale();
+     }
+ 
++    /** Rotate by the shortest way round (350 -> 10 turns 20 deg, not 340). */
++    turnTo(it, heading) {
++      const delta = ((heading - it.angle + 540) % 360) - 180;
++      it.angle += delta;
++      this.applyHeading(it);
++    }
++    applyHeading(it) {
++      const rot = it.marker.getElement()?.querySelector('.bus-rot');
++      if (rot) rot.style.transform = `rotate(${it.angle}deg)`;
++    }
++
+     age(it) { return it.secondsAgo + (Date.now() - it.receivedAt) / 1000; }
+ 
+     refreshStale() {
+@@ -145,11 +203,104 @@
+     }
+   }
+ 
+-  /** Friendly banner; special-cases file:// where fetch() is blocked. */
++  /** Bottom card listing the buses still approaching the tapped stop; refreshes itself while open. */
++  class StopCard {
++    constructor(mapView) {
++      this.mapView = mapView;
++      this.root = $('stop-card');
++      this.list = $('stop-card-list');
++      this.foot = $('stop-card-foot');
++      this.stop = null;
++      this.timer = null;
++      this.ctrl = null;
++      this.failures = 0;
++      $('stop-card-close').addEventListener('click', () => this.close());
++      document.addEventListener('keydown', e => { if (e.key === 'Escape') this.close(); });
++      mapView.map.on('click', () => this.close());
++      document.addEventListener('visibilitychange', () => { if (this.stop && !document.hidden) this.refresh(0); });
++    }
++
++    open(stop) {
++      this.stop = stop;
++      this.failures = 0;
++      $('stop-card-title').textContent = stop.name;
++      $('stop-card-sub').textContent = `Stop ${stop.order}${stop.code ? ' \u00b7 ' + stop.code : ''}`;
++      this.list.className = 'stop-card-list';
++      this.list.innerHTML = '<li class="muted">Loading arrivals&hellip;</li>';
++      this.foot.textContent = '';
++      this.root.hidden = false;
++      document.body.classList.add('card-open');
++      this.mapView.selectStop(stop.id);
++      this.syncHeight();
++      // keep the tapped stop visible above the card (phones) / beside it (desktop)
++      const h = window.innerWidth < 768 ? this.root.offsetHeight + 24 : 0;
++      this.mapView.map.panInside([stop.lat, stop.lng], { paddingTopLeft: [30, 130], paddingBottomRight: [30, h + 30] });
++      this.refresh(0);
++    }
++
++    close() {
++      if (!this.stop) return;
++      this.stop = null;
++      clearTimeout(this.timer);
++      this.ctrl?.abort();
++      this.root.hidden = true;
++      document.body.classList.remove('card-open');
++      this.mapView.selectStop(null);
++    }
++
++    syncHeight() { document.documentElement.style.setProperty('--card-h', this.root.offsetHeight + 'px'); }
++
++    refresh(delay) {
++      clearTimeout(this.timer);
++      this.timer = setTimeout(() => this.load(), delay);
++    }
++
++    async load() {
++      const stop = this.stop;
++      if (!stop) return;
++      if (document.hidden) return;                       // resumes on visibilitychange
++      this.ctrl?.abort();
++      this.ctrl = new AbortController();
++      try {
++        const etas = await ApiClient.loadStopEtas(stop.id, this.ctrl.signal);
++        if (this.stop !== stop) return;                  // card was closed / switched meanwhile
++        this.failures = 0;
++        this.render(etas);
++      } catch (err) {
++        if (err.kind === 'cancelled' || this.stop !== stop) return;
++        this.failures += 1;
++        this.list.classList.add('dim');
++        this.foot.textContent = looksLikeWakingUp(err)
++          ? 'Server is waking up or unreachable. Retrying...'
++          : "Couldn't refresh arrivals. Retrying...";
++        if (this.failures === 1 && this.list.querySelector('.muted')) {
++          this.list.innerHTML = '<li class="muted">Arrivals unavailable right now.</li>';
++        }
++      }
++      this.syncHeight();
++      if (this.stop === stop) this.refresh(CONFIG.etaPollMs);
++    }
++
++    render(etas) {
++      this.list.className = 'stop-card-list';
++      if (!etas.length) {
++        this.list.innerHTML = '<li class="muted">No buses are approaching this stop right now.</li>';
++      } else {
++        this.list.innerHTML = etas.map(e => {
++          const when = e.eta_minutes < 1 ? 'Arriving' : `${e.eta_minutes} min`;
++          return `<li><span>${esc(e.bus_code)}</span> &mdash; <span class="eta">${when}</span> ` +
++                 `<span class="dist">(${formatDistance(e.distance_m)})</span>` +
++                 (e.stale ? ' <span class="tag">no recent signal</span>' : '') + '</li>';
++        }).join('');
++      }
++      this.foot.textContent = `Updated ${formatClock(new Date())} \u00b7 refreshes every ${CONFIG.etaPollMs / 1000} s`;
++    }
++  }
++
++  /** Blocking error panel for problems retrying cannot fix (file://, missing seed data). */
+   function showError(err) {
+-    const banner = document.getElementById('error-banner');
+-    const isFile = location.protocol === 'file:';
+-    if (isFile) {
++    const banner = $('error-banner');
++    if (location.protocol === 'file:') {
+       banner.innerHTML = '<strong>Open via a local server.</strong> Browsers block data loading from <code>file://</code>. ' +
+         'Run <code>python manage.py runserver</code> and open <code>http://127.0.0.1:8000/</code> ' +
+         '(or use VS Code Live Server with the backend running).';
+@@ -158,11 +309,31 @@
+       banner.innerHTML = `<strong>Could not load route data.</strong> ${esc(err.message)}${hint}`;
+     }
+     banner.hidden = false;
+-    document.getElementById('bus-status').textContent = 'Data unavailable';
++    $('bus-status').textContent = 'Data unavailable';
++  }
++
++  /** Load the route, retrying with a friendly banner while a sleeping Render service starts. */
++  async function loadRouteWithRetry() {
++    const started = Date.now();
++    for (let attempt = 1; ; attempt++) {
++      try {
++        const route = await ApiClient.loadRoute();
++        NetBanner.hide();
++        return route;
++      } catch (err) {
++        if (location.protocol === 'file:' || err.status === 404 || (err.status && err.status < 500)) throw err;
++        const secs = Math.round((Date.now() - started) / 1000);
++        NetBanner.show(looksLikeWakingUp(err)
++          ? `Server is waking up (free hosting sleeps when idle). This can take up to a minute... ${secs} s`
++          : `Server error (${err.status}). Retrying...`, 'warn');
++        $('bus-status').textContent = 'Connecting to server...';
++        await sleep(Math.min(1500 * attempt, 6000));
++      }
++    }
+   }
+ 
+   async function main() {
+-    const statusEl = document.getElementById('bus-status');
++    const statusEl = $('bus-status');
+     const setStatus = (text, kind = '') => { statusEl.textContent = text; statusEl.className = 'status' + (kind ? ' ' + kind : ''); };
+ 
+     const view = new MapView('map');
+@@ -170,44 +341,54 @@
+ 
+     let route;
+     try {
+-      route = await ApiClient.loadRoute();
++      route = await loadRouteWithRetry();
+     } catch (err) {
+       console.error(err);
+       showError(err);
+       return;
+     }
++    const card = new StopCard(view);
+     view.drawRoute(route.path);
+-    view.drawStops(route.stops);
++    view.drawStops(route.stops, stop => card.open(stop));
+ 
+     const layer = new BusLayer(view.map);
+     let online = true;
++    let failStreak = 0;
++    let pollTimer = null;
+ 
+     const render = () => {
+       const s = layer.summary();
+       if (!online) {
+-        setStatus(s ? `Connection lost, retrying... (${s.code} last seen ${formatAge(s.age)})`
+-                    : 'Connection lost, retrying...', 'error');
++        setStatus(s ? `Connection lost (${s.code} last seen ${formatAge(s.age)})` : 'Connection lost', 'error');
+       } else if (!s) {
+         setStatus('Waiting for a bus to report...');
+       } else {
+-        setStatus(`${s.code} \u00b7 Updated ${formatAge(s.age)}${s.stale ? ' (no recent signal)' : ''}`,
+-                  s.stale ? 'stale' : '');
++        setStatus(`${s.code} \u00b7 Updated ${formatAge(s.age)}${s.stale ? ' (no recent signal)' : ''}`, s.stale ? 'stale' : '');
+       }
+     };
+ 
+     // Chained setTimeout (not setInterval) so slow responses never overlap.
+     const poll = async () => {
++      if (document.hidden) { schedule(CONFIG.pollMs); return; }   // do not burn data in a background tab
+       try {
+         layer.update(await ApiClient.loadBuses());
+-        online = true;
++        online = true; failStreak = 0;
++        NetBanner.hide();
+       } catch (err) {
+         console.warn(err);
+-        online = false;
++        online = false; failStreak += 1;
++        if (failStreak >= 2) {                           // ignore a single dropped request
++          NetBanner.show([502, 503, 504].includes(err.status)
++            ? 'Server is waking up or restarting. Showing last known positions, retrying...'
++            : "Can't reach the server. Showing last known positions, retrying...", 'error');
++        }
+       }
+       render();
+-      setTimeout(poll, CONFIG.pollMs);
++      schedule(CONFIG.pollMs);
+     };
++    const schedule = ms => { clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); };
+ 
++    document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(0); });
+     setInterval(() => { layer.refreshStale(); render(); }, 1000);   // tick "X s ago" and stale colour
+     poll();
+   }
+diff --git a/web/index.html b/web/index.html
+index 0a941e8..915f45d 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -14,13 +14,27 @@
+     <h1>City Bus Tracker</h1>
+     <p>Gazipur Chowrasta &rarr; Abdullahpur</p>
+     <p id="bus-status" class="status">Loading route&hellip;</p>
++    <p id="net-banner" class="net-banner" role="status" aria-live="polite" hidden></p>
+   </header>
+-  <div id="map" role="application" aria-label="Bus route map"></div>
++  <div id="map" role="application" aria-label="Bus route map. Tap a numbered stop to see arriving buses."></div>
++
++  <!-- Bottom card: upcoming buses for the tapped stop -->
++  <section id="stop-card" class="stop-card" role="dialog" aria-labelledby="stop-card-title" hidden>
++    <div class="stop-card-head">
++      <div>
++        <h2 id="stop-card-title"></h2>
++        <p id="stop-card-sub" class="stop-card-sub"></p>
++      </div>
++      <button id="stop-card-close" class="stop-card-close" type="button" aria-label="Close arrivals">&times;</button>
++    </div>
++    <ul id="stop-card-list" class="stop-card-list" aria-live="polite"></ul>
++    <p id="stop-card-foot" class="stop-card-foot"></p>
++  </section>
++
+   <div id="error-banner" class="error-banner" hidden></div>
+ 
+   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+-  <!-- Classic deferred script (not type="module") so the file:// error banner
+-       can still run; browsers block ES modules on file:// URLs. -->
++  <!-- Classic deferred script (not type="module") so the file:// error banner can still run. -->
+   <script src="app.js" defer></script>
+ </body>
+-</html>
+\ No newline at end of file
++</html>
+diff --git a/web/style.css b/web/style.css
+index b429618..7d3f761 100644
+--- a/web/style.css
++++ b/web/style.css
+@@ -32,16 +32,57 @@ html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, "Se
+   font-size: 12px; font-weight: 700; color: var(--accent);
+   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+ }
+-/* Live bus marker with pulse ring */
+-.bus-marker {
+-  display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%;
+-  background: #e5484d; border: 3px solid #fff; color: #fff; font-weight: 800; font-size: 13px;
+-  box-shadow: 0 0 0 0 rgba(229, 72, 77, 0.6); animation: pulse 1.8s infinite;
+-  transition: background 0.3s;
+-}
++/* Live bus marker: pulse ring wrapper + a rotating arrow-shaped bus (heading 0 = north) */
++.bus-marker { position: relative; width: 38px; height: 38px; border-radius: 50%;
++  box-shadow: 0 0 0 0 rgba(229, 72, 77, 0.6); animation: pulse 1.8s infinite; }
++.bus-rot { width: 100%; height: 100%; transition: transform 0.6s ease-out; will-change: transform; }
++.bus-rot svg { width: 100%; height: 100%; display: block; filter: drop-shadow(0 1px 3px rgba(0,0,0,.45)); }
++.bus-body { fill: #e5484d; stroke: #fff; stroke-width: 2.5; transition: fill 0.3s; }
++.bus-glass { fill: #fff; opacity: .92; }
+ @keyframes pulse { 70% { box-shadow: 0 0 0 16px rgba(229, 72, 77, 0); } 100% { box-shadow: 0 0 0 0 rgba(229, 72, 77, 0); } }
+ /* No report for > 60 s: grey, no pulse */
+-.bus-marker.stale { background: #8a94a3; animation: none; box-shadow: none; }
++.bus-marker.stale { animation: none; box-shadow: none; }
++.bus-marker.stale .bus-body { fill: #8a94a3; }
++
++/* Selected stop */
++.stop-marker { transition: transform 0.15s, background 0.15s, color 0.15s; cursor: pointer; }
++.stop-marker.selected { transform: scale(1.3); background: var(--accent); color: #fff; }
++
++/* Network / "server waking up" banner inside the header */
++.net-banner { margin: 8px 0 0 !important; padding: 7px 10px; border-radius: 10px; font-size: 0.82rem !important;
++  font-weight: 600; opacity: 1 !important; background: #fff4d6; color: #7a4b00; border: 1px solid #f0c36b; }
++.net-banner.error { background: #fff0f0; color: #a61e1e; border-color: #e5484d; }
++
++/* Bottom card with upcoming buses for the tapped stop */
++.stop-card {
++  position: fixed; z-index: 1050; left: 0; right: 0; bottom: 0;
++  padding: 14px 16px calc(env(safe-area-inset-bottom, 0px) + 14px);
++  max-height: 55vh; overflow-y: auto; border-radius: 20px 20px 0 0;
++  background: rgba(255, 255, 255, 0.94); border: 1px solid var(--glass-border);
++  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
++  box-shadow: 0 -8px 28px rgba(20, 32, 46, 0.22);
++  animation: sheet-up 0.22s ease-out;
++}
++.stop-card[hidden] { display: none; }
++@keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } to { transform: none; opacity: 1; } }
++.stop-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
++.stop-card h2 { margin: 0; font-size: 1.1rem; }
++.stop-card-sub { margin: 2px 0 0; font-size: 0.82rem; color: #5d6b7c; }
++.stop-card-close { flex: none; width: 44px; height: 44px; margin: -8px -8px 0 0; border: 0; border-radius: 50%;
++  background: transparent; font-size: 28px; line-height: 1; color: #5d6b7c; cursor: pointer; }
++.stop-card-close:hover { background: rgba(0, 0, 0, 0.06); }
++.stop-card-close:focus-visible { outline: 3px solid var(--accent); }
++.stop-card-list { list-style: none; margin: 10px 0 0; padding: 0; }
++.stop-card-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 11px 0;
++  border-top: 1px solid rgba(20, 32, 46, 0.1); font-size: 1rem; font-variant-numeric: tabular-nums; }
++.stop-card-list li.muted { color: #5d6b7c; font-size: 0.92rem; }
++.stop-card-list .eta { font-weight: 800; color: var(--accent); }
++.stop-card-list .dist { color: #5d6b7c; }
++.stop-card-list .tag { font-size: 0.72rem; font-weight: 700; padding: 1px 8px; border-radius: 999px; background: #e8ecf1; color: #5d6b7c; }
++.stop-card-list.dim { opacity: 0.55; }
++.stop-card-foot { margin: 8px 0 0; font-size: 0.75rem; color: #5d6b7c; }
++/* keep Leaflet's zoom buttons above the card */
++body.card-open .leaflet-bottom.leaflet-right { bottom: var(--card-h, 0px); }
+ 
+ .error-banner {
+   position: fixed; z-index: 1100; left: 12px; right: 12px; bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+@@ -51,5 +92,17 @@ html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, "Se
+ 
+ @media (min-width: 768px) {
+   .glass-header { right: auto; width: 360px; left: 20px; top: 20px; }
++  .stop-card { left: 20px; right: auto; bottom: 20px; width: 380px; border-radius: 20px; }
++  body.card-open .leaflet-bottom.leaflet-right { bottom: 0; }
++}
++@media (prefers-reduced-motion: reduce) {
++  .bus-marker, .stop-card { animation: none; }
++  .bus-rot, .stop-marker { transition: none; }
+ }
+-@media (prefers-reduced-motion: reduce) { .bus-marker { animation: none; } }
+\ No newline at end of file
++@media (prefers-color-scheme: dark) {
++  .stop-card { background: rgba(24, 34, 47, 0.94); color: #e6edf5; border-color: rgba(255,255,255,.12); }
++  .stop-card-sub, .stop-card-foot, .stop-card-list .dist, .stop-card-list li.muted, .stop-card-close { color: #a9b6c6; }
++  .stop-card-list li { border-top-color: rgba(255,255,255,.12); }
++  .stop-card-list .eta { color: #6aa5ff; }
++  .stop-card-list .tag { background: #2a3646; color: #a9b6c6; }
++}
+\ No newline at end of file
